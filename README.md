@@ -6,7 +6,7 @@ It takes the downloads your browser starts and fetches them over several connect
 - **Fast.** Each file is split into segments that download in parallel, and idle connections take over the tail of busy ones.
 - **Resumable.** Pause, lose the connection, or quit: Komizo carries on from where it stopped.
 - **In your browser.** An extension for Chrome, Edge, Brave, Arc and Vivaldi, and one for Safari inside the app, hand downloads over as you click them, cookies included, so files behind a login just work.
-- **Video.** The extension's popup lists what a page plays, the video you are watching first; HLS and DASH streams are saved whole, and separate video and audio tracks are joined into one file on your Mac, without re-encoding. The sites it was tested on are behind the ? in the app's toolbar.
+- **Video.** The extension's popup shows the video you are watching with one button to grab it, and the page's other videos one click away; HLS and DASH streams are saved as one file, and separate video and audio tracks are joined into one file on your Mac, without re-encoding. The sites it was tested on are behind the ? in the app's toolbar.
 - **Speed limit.** One cap for every download together, from Settings or the menu bar.
 - **Private.** Komizo talks to its extension on your own Mac only. Nothing is sent anywhere.
 
@@ -32,7 +32,9 @@ You need Xcode and XcodeGen (`brew install xcodegen`), and Node for the extensio
 ## Privacy
 
 Komizo downloads what you ask it to and keeps its list on your Mac.
-The extension sends a download's address and that site's cookies to the app on your own Mac, so the download works as it would in the browser; neither goes anywhere else.
+The extension sends a download's address, and the cookies your browser would send with it, to the app on your own Mac, so the download works as it would in the browser.
+The app sends each cookie only to the sites the browser would send it to.
+In a private window the extension does nothing.
 When the popup lists a page's videos, Komizo reads the start of each (or its playlist) from the same site, to tell which one you are watching; it keeps nothing from those reads.
 The only other requests are a daily check for a newer release, which you can turn off in Settings, and the installer's, both to GitHub.
 

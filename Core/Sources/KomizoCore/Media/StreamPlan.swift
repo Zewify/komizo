@@ -48,6 +48,12 @@ public struct StreamTrack: Hashable, Sendable {
 public struct StreamPlan: Hashable, Sendable {
     public var video: StreamTrack
     public var audio: StreamTrack?
+    /// What the playlist or manifest says of the picture, when it says it.
+    public var width: Int?
+    public var height: Int?
+    public var codec: String?
+    /// The sound is inside the video track, as far as the playlist names its codecs.
+    public var hasMuxedSound = false
 
     public init(video: StreamTrack, audio: StreamTrack? = nil) {
         self.video = video
@@ -77,12 +83,12 @@ public struct MediaFetcher: Sendable {
         while true {
             var request = URLRequest(url: url)
             request.timeoutInterval = 30
-            for (key, value) in context.allHeaders { request.setValue(value, forHTTPHeaderField: key) }
+            for (key, value) in context.headers(for: url) { request.setValue(value, forHTTPHeaderField: key) }
             if let range { request.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range") }
             do {
                 var response: HTTPURLResponse?
                 var data = Data()
-                reading: for try await event in HTTPStream.open(request, session: session, original: url) {
+                reading: for try await event in HTTPStream.open(request, session: session, context: context) {
                     switch event {
                     case .response(let http): response = http
                     case .data(let chunk, let consumed):
@@ -164,6 +170,12 @@ public enum StreamSource {
             }
             guard endList else { throw liveStream }
             var plan = StreamPlan(video: StreamTrack(segments: segments, map: map))
+            let size = (best.resolution ?? "").lowercased().split(separator: "x").compactMap { Int($0) }
+            if size.count == 2 { (plan.width, plan.height) = (size[0], size[1]) }
+            let codecs = (best.codecs ?? "").lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let isSound = { (codec: String) in ["mp4a", "ac-3", "ec-3"].contains(where: codec.hasPrefix) }
+            plan.codec = codecs.first { !isSound($0) }
+            plan.hasMuxedSound = codecs.contains(where: isSound)
             if let rendition = HLS.audio(for: best, in: renditions), let audioURL = rendition.uri {
                 guard case .media(let audioSegments, let audioMap, _) = try await playlist(audioURL, fetcher: fetcher) else {
                     throw DownloadFailure("The stream's audio playlist points at other playlists.")

@@ -1,5 +1,5 @@
 // End-to-end check of the media grabber against a real page: launches a throwaway Chrome with the extension, pairs
-// it, opens the page, starts playback, prints what the sniffer found, grabs the best item, presses Start in Komizo's
+// it, opens the page, starts playback, prints what the popup would show, grabs the main video, presses Start in Komizo's
 // catch panel, and follows the new download in Komizo's own library until it finishes, failing on a silent result.
 //   KOMIZO_CHROME=<chrome-for-testing-binary> node scripts/e2e-media.mjs <page-url> [seconds-to-watch]
 // Needs a running Komizo.
@@ -80,19 +80,17 @@ try {
   if (!tab) throw new Error('could not find the page tab');
   console.log('page title:', tab.title, '| url:', tab.url);
   const state = await ask({ type: 'status', tabId: tab.id, tabUrl: tab.url, tabTitle: tab.title });
-  console.log(`sniffed ${state.items.length} item(s):`);
-  const known = (i) => [i.duration ? `${Math.round(i.duration)}s` : '', i.width ? `${i.width}x${i.height}` : '', i.video === undefined ? '' : `video:${i.video}`, i.audio === undefined ? '' : `sound:${i.audio}`, i.live ? 'LIVE' : '', i.error ? `UNOPENABLE (${i.error})` : ''].filter(Boolean).join(' ');
-  for (const item of state.items) console.log(`  ${item.playing ? '▶' : ' '} ${item.kind}  ${item.label || item.contentType || '-'}  ${known(item)}  ${item.url.slice(0, 90)}`);
+  const known = (copy) => [copy.kind, copy.duration ? `${Math.round(copy.duration)}s` : '', copy.width ? `${copy.width}x${copy.height}` : '', copy.codec || '', copy.audio === undefined ? '' : `sound:${copy.audio}`, copy.url.slice(0, 90)].filter(Boolean).join('  ');
   console.log('page title:', state.pageTitle);
-  // What a person would press: the video they are watching, when Komizo can tell; else the best of the rest.
-  // Items the popup shows as live or as a link Komizo cannot open are not ones a person would press.
-  const usable = state.items.filter((i) => !i.live && !i.error);
-  const pick = usable.find((i) => i.playing) || usable.find((i) => i.kind === 'page') || usable.find((i) => i.kind === 'dash' && /^This video/.test(i.label || '')) || usable.find((i) => i.kind === 'dash')
-    || usable.find((i) => i.kind === 'hls' || i.kind === 'mpd') || usable.filter((i) => i.kind === 'file').sort((a, b) => (b.size || 0) - (a.size || 0))[0];
-  if (!pick) throw new Error('nothing to grab');
-  console.log('grabbing', pick.kind, pick.url.slice(0, 120));
+  console.log('main:', state.main ? `${state.main.clock}  ${state.main.error || state.main.facts}` : 'none, the popup asks the person to pick');
+  for (const copy of state.main ? state.main.copies : []) console.log(`  ${known(copy)}`);
+  console.log(`${state.others.length} other video(s):`);
+  for (const other of state.others) console.log(`  ${other.title} · ${other.subtitle}`);
+  // What a person would press: the main button, else the first row that can be saved.
+  const pick = state.main || state.others.find((o) => o.copies.length);
+  if (!pick || !pick.copies.length) throw new Error(`nothing to grab${pick ? `: ${pick.error || pick.facts}` : ''}`);
   const before = new Set(library().map((d) => d.id));
-  const grabbed = await ask({ type: 'grab', item: pick, referrer: tab.url, pageTitle: state.pageTitle || tab.title });
+  const grabbed = await ask({ type: 'grab', copies: pick.copies, referrer: tab.url, pageTitle: state.pageTitle || tab.title });
   console.log('grab', JSON.stringify(grabbed));
   if (!grabbed.ok) throw new Error('grab refused');
   if (!(await pressStart())) throw new Error('the catch panel never offered Start (its error, if any, is on screen)');

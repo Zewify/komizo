@@ -106,7 +106,7 @@ public enum Filename {
         let ext = fileExtension(for: contentType) ?? (url.pathExtension.isEmpty ? nil : url.pathExtension.lowercased())
         var title = displayTitle(pageTitle ?? "")
         // A bare site name ("Facebook") names nothing; the video's id at least tells two grabs apart.
-        if let videoId, !title.isEmpty, !title.contains(" "), !title.contains("|"), !title.contains("-") { title += " " + videoId }
+        if let videoId, !title.isEmpty, isBare(title) { title += " " + videoId }
         guard !title.isEmpty else {
             if let ext, (urlName as NSString).pathExtension.lowercased() != ext { return urlName + "." + ext }
             return urlName
@@ -114,8 +114,12 @@ public enum Filename {
         title = title.replacingOccurrences(of: " | ", with: " - ").replacingOccurrences(of: " – ", with: " - ")
         let base = sanitised(title)
         guard let ext, ext != "m3u8", ext != "mpd" else { return base }
-        return base.lowercased().hasSuffix("." + ext) ? base : base + "." + ext
+        if base.lowercased().hasSuffix("." + ext) { return base }
+        return (base.hasSuffix(".") ? String(base.dropLast()) : base) + "." + ext
     }
+
+    /// Whether a page title is a single word, the site's name, and so says nothing of the video.
+    public static func isBare(_ title: String) -> Bool { !title.contains { " |-".contains($0) } }
 
     public static func fileExtension(for contentType: String?) -> String? {
         switch contentType?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() {

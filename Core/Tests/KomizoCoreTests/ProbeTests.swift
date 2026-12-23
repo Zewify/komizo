@@ -54,7 +54,7 @@ struct ProbeTests {
     }
 
     @Test func contextHeadersAreSent() async throws {
-        let context = RequestContext(referrer: "https://ref.example/", cookies: "s=1; t=2", userAgent: "KomizoTest/1", headers: ["X-Extra": "yes"])
+        let context = RequestContext(referrer: "https://ref.example/", cookies: Cookie.header("s=1; t=2", for: server.baseURL), userAgent: "KomizoTest/1", headers: ["X-Extra": "yes"])
         _ = try await Probe.run(server.url("/blob.bin"), context: context, session: .shared)
         let headers = try #require(server.requests.last?.headers)
         #expect(headers["referer"] == "https://ref.example/")
@@ -71,7 +71,7 @@ struct ProbeTests {
     @Test func cookiesDoNotFollowARedirectToAnotherHost() async throws {
         let elsewhere = URL(string: "http://localhost:\(server.port)/blob.bin")!
         server["/away"] = TestServer.Resource(data: Data(), headers: ["Location": elsewhere.absoluteString], status: 302)
-        let context = RequestContext(referrer: "https://ref.example/", cookies: "s=1", userAgent: "UA")
+        let context = RequestContext(referrer: "https://ref.example/", cookies: Cookie.header("s=1", for: server.baseURL), userAgent: "UA")
         let result = try await Probe.run(server.url("/away"), context: context, session: .shared)
         #expect(result.finalURL.host == "localhost")
         let redirected = try #require(server.requests.last)

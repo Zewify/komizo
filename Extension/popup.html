@@ -1,32 +1,69 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
+  <title>Komizo</title>
+  <!-- Pictures come from the browser itself, never from the network. -->
+  <meta http-equiv="Content-Security-Policy" content="img-src 'self' data:">
   <style>
-    :root { color-scheme: light dark; font: 13px -apple-system, system-ui, sans-serif; }
-    body { margin: 0; width: 300px; padding: 12px; }
+    :root { color-scheme: light dark; }
+    /* The font is set on body: Chrome gives an extension page's body its own 75% size, which a size on :root does not reach. */
+    body { margin: 0; width: 300px; padding: 12px; font: 13px/normal -apple-system, system-ui, sans-serif; }
+    [hidden] { display: none !important; }
     h1 { font-size: 14px; margin: 0 0 8px; display: flex; align-items: center; gap: 8px; }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: #8e8e93; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #8e8e93; flex: none; }
     .dot.on { background: #34c759; }
     .dot.warn { background: #ff9f0a; }
     p { margin: 6px 0; color: color-mix(in srgb, currentColor 65%, transparent); }
-    button { font: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); background: color-mix(in srgb, currentColor 6%, transparent); cursor: pointer; }
-    button.primary { background: #1098f4; color: white; border-color: #1098f4; }
-    label { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
-    ul { list-style: none; padding: 0; margin: 8px 0 0; max-height: 240px; overflow: auto; }
-    li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
-    li button { flex-shrink: 0; white-space: nowrap; }
-    li .text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-    li .title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    li .subtitle.error { color: #ff453a; white-space: normal; }
-    li .subtitle { font-size: 11px; color: color-mix(in srgb, currentColor 50%, transparent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    h2 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin: 10px 0 2px; color: color-mix(in srgb, currentColor 55%, transparent); }
-    .error { color: #ff453a; }
+    button { font: inherit; color: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); background: color-mix(in srgb, currentColor 6%, transparent); cursor: pointer; }
+    button:disabled { cursor: default; color: color-mix(in srgb, currentColor 60%, transparent); }
+    /* The icon's blue, darkened until white on it reads at 4.5:1. */
+    button.primary:not(:disabled) { background: #0d7bc6; color: white; border-color: #0d7bc6; }
+    button:focus-visible, summary:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid #1098f4; outline-offset: 2px; }
     .muted { color: color-mix(in srgb, currentColor 55%, transparent); font-size: 12px; }
+    .error { color: light-dark(#c9150c, #ff6961); }
+    .hint { margin: 0; padding: 4px 0 10px; }
+
+    /* The video being watched. */
+    .stage, .thumb { position: relative; display: grid; place-items: center; overflow: hidden; background: #17191d; }
+    .stage { height: 172px; border-radius: 8px; }
+    .stage img { width: 100%; height: 172px; object-fit: contain; }
+    .stage img.wide { object-fit: cover; }
+    .stage::after, .thumb::after { content: ''; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px #ffffff1f; pointer-events: none; }
+    .length { position: absolute; right: 6px; bottom: 6px; padding: 1px 6px; border-radius: 4px; background: #000c; color: #fff; font-weight: 600; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .length.live { background: #d70015; }
+    .name { font-weight: 600; font-size: 14px; margin: 10px 0 1px; }
+    .name, .title, .subtitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .facts { margin: 0 0 10px; font-size: 12px; }
+    .facts.error { font-size: inherit; }
+    .big { display: block; width: 100%; padding: 9px 10px; font-size: 14px; font-weight: 600; }
+    .big:disabled { background: color-mix(in srgb, currentColor 8%, transparent); border-color: transparent; }
+
+    /* The others. */
+    details { margin-top: 10px; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+    summary { padding: 9px 0; cursor: pointer; color: color-mix(in srgb, currentColor 70%, transparent); }
+    /* Reaches into the body's padding, so a scroll bar stands there; the rows keep the width of the rest either way. */
+    ul { list-style: none; margin: 0 -12px 0 0; padding: 0; max-height: 342px; overflow: hidden auto; scrollbar-width: thin; }
+    #main:not([hidden]) ~ details ul { max-height: 171px; }
+    li { box-sizing: border-box; width: 300px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+    li button { flex-shrink: 0; white-space: nowrap; }
+    .thumb { width: 44px; height: 44px; border-radius: 5px; flex: none; }
+    .thumb img { width: 44px; height: 44px; object-fit: cover; }
+    .text { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+    .title { font-weight: 500; }
+    .subtitle { font-size: 11px; color: color-mix(in srgb, currentColor 55%, transparent); }
+    .subtitle.error { color: light-dark(#c9150c, #ff6961); white-space: normal; }
+
+    .foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 2px; padding-top: 8px; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); font-size: 12px; }
+    #main:not([hidden]) + details[hidden] + .foot { margin-top: 12px; }
+    .foot label { display: flex; align-items: center; gap: 4px; }
+    .foot input { margin-left: 0; }
   </style>
 </head>
 <body>
   <h1><span class="dot" id="dot"></span> Komizo <span class="muted" id="state"></span></h1>
+  <p class="hint" id="wait">Looking for the video…</p>
+  <p class="hint" id="private" hidden>Komizo does nothing in private windows. To save from this page, open it in a normal window.</p>
   <div id="connect" hidden>
     <p id="connectHint">Press Connect, then allow this browser in the Komizo window.</p>
     <button class="primary" id="pairButton">Connect to Komizo</button>
@@ -37,20 +74,18 @@
     <p class="muted" id="portHint"></p>
   </div>
   <div id="ready" hidden>
-    <label><input type="checkbox" id="capture"> Catch downloads</label>
-    <div id="mediaSection" hidden>
-      <div id="pageGroup" hidden>
-        <h2>From this page</h2>
-        <ul id="pageMedia"></ul>
-      </div>
-      <div id="seenGroup" hidden>
-        <h2>Seen while playing</h2>
-        <p class="muted">What the player fetched. A stream is saved whole, picture and sound together.</p>
-        <ul id="media"></ul>
-      </div>
-      <p class="muted" id="noMedia">Nothing yet. Play a video and look again.</p>
+    <p class="hint" id="hint" hidden></p>
+    <div id="main" hidden>
+      <div class="stage" id="stage"><span class="length" id="length"></span></div>
+      <div class="name" id="name"></div>
+      <p class="facts" id="facts" role="status"></p>
+      <button class="primary big" id="grab"></button>
     </div>
-    <p class="muted"><a href="#" id="options">Options</a> · <a href="#" id="disconnect">Disconnect</a></p>
+    <details id="others" hidden>
+      <summary id="othersTitle"></summary>
+      <ul id="list"></ul>
+    </details>
+    <div class="foot"><label><input type="checkbox" id="capture"> Catch downloads</label><span><a href="#" id="options">Options</a> · <a href="#" id="disconnect">Disconnect</a></span></div>
   </div>
   <script src="lib/media.js"></script>
   <script src="popup.js"></script>

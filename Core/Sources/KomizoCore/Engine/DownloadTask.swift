@@ -261,7 +261,7 @@ public actor DownloadTask {
         if segment.isComplete { return }
         var request = URLRequest(url: finalURL)
         request.timeoutInterval = 30
-        for (key, value) in download.context.headers(for: finalURL, original: download.url) { request.setValue(value, forHTTPHeaderField: key) }
+        for (key, value) in download.context.headers(for: finalURL) { request.setValue(value, forHTTPHeaderField: key) }
         if download.resumable {
             request.setValue("bytes=\(segment.position)-\(segment.end)", forHTTPHeaderField: "Range")
         }
@@ -276,7 +276,7 @@ public actor DownloadTask {
 
         var sawResponse = false
         do {
-            for try await event in HTTPStream.open(request, session: session, original: download.url) {
+            for try await event in HTTPStream.open(request, session: session, context: download.context) {
                 switch event {
                 case .response(let response):
                     sawResponse = true

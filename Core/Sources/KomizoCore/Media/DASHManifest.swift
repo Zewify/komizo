@@ -57,8 +57,12 @@ public enum DASHManifest {
             throw sawProtectedVideo ? ParseError.drm : ParseError.noPlayableVideo
         }
         let audio = audios.max { ($0.main ? 1 : 0, $0.bandwidth) < ($1.main ? 1 : 0, $1.bandwidth) }
-        return StreamPlan(video: try track(video, period: period, base: periodBase, periodDuration: periodDuration),
-                          audio: try audio.map { try track($0, period: period, base: periodBase, periodDuration: periodDuration) })
+        var plan = StreamPlan(video: try track(video, period: period, base: periodBase, periodDuration: periodDuration),
+                              audio: try audio.map { try track($0, period: period, base: periodBase, periodDuration: periodDuration) })
+        plan.width = Int(video.rep["width"] ?? video.set["width"] ?? "")
+        plan.height = Int(video.rep["height"] ?? video.set["height"] ?? "")
+        plan.codec = (video.rep["codecs"] ?? video.set["codecs"])?.lowercased()
+        return plan
     }
 
     private struct Candidate {

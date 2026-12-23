@@ -5,7 +5,7 @@ import SwiftUI
 /// Opens and tracks the app's windows: the main list and the floating catch panel.
 @MainActor
 @Observable
-final class WindowManager {
+final class WindowManager: NSObject, NSWindowDelegate {
     @ObservationIgnored private let model: AppModel
     @ObservationIgnored private var main: NSWindow?
     @ObservationIgnored private var catchPanel: NSPanel?
@@ -41,7 +41,7 @@ final class WindowManager {
         return window
     }
 
-    /// The catch panel floats above everything and shows the oldest pending download; it closes itself when none are left.
+    /// The catch panel floats above everything and shows the pending downloads one by one; it closes itself when none are left.
     func showCatchPanel() {
         guard !model.pending.isEmpty else { catchPanel?.close(); return }
         if catchPanel == nil {
@@ -55,6 +55,7 @@ final class WindowManager {
             panel.becomesKeyOnlyIfNeeded = false
             panel.hidesOnDeactivate = false
             panel.setFrameAutosaveName("KomizoCatch")
+            panel.delegate = self
             catchPanel = panel
         }
         guard let panel = catchPanel else { return }
@@ -73,6 +74,13 @@ final class WindowManager {
         if model.pending.isEmpty { catchPanel?.close() }
     }
 
+    /// The panel's close button is its Cancel, and the next download waiting takes its place. What was started goes on
+    /// without the window, and appears in the list.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if let shown = model.shown, !shown.willStart { model.dismissCatch(shown.id) }
+        return model.pending.allSatisfy(\.willStart)
+    }
+
     func showSettings() {
         NSApp.activate()
         openSettings?()
@@ -82,8 +90,8 @@ final class WindowManager {
     func showForDebugging(_ target: String) {
         switch target {
         case "settings": showSettings()
-        case "catch":
-            model.debugInjectCatch()
+        case "catch", "finding", "refused":
+            model.debugInjectCatch(target)
             showCatchPanel()
         default: showMain()
         }

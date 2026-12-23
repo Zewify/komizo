@@ -7,7 +7,7 @@ public struct IncomingDownload: Codable, Sendable, Hashable {
     public var url: String
     public var filename: String?
     public var referrer: String?
-    public var cookies: String?
+    public var cookies: [Cookie]?
     public var userAgent: String?
     public var headers: [String: String]?
     /// `file`, `hls`, `mpd`, `dash` or `page`; only on `/media`.
@@ -17,9 +17,16 @@ public struct IncomingDownload: Codable, Sendable, Hashable {
     public var audioUrl: String?
     /// The site's id for the video, for naming when the page title names nothing.
     public var videoId: String?
+    /// One per click on Grab: every copy of the video that is tried carries it, so they share one window.
+    public var grab: String?
+    /// Another copy follows when this one is refused.
+    public var more: Bool?
+    /// The browser downloads it itself when Komizo refuses.
+    public var browserKeeps: Bool?
 
-    public init(url: String, filename: String? = nil, referrer: String? = nil, cookies: String? = nil, userAgent: String? = nil,
-                headers: [String: String]? = nil, kind: String? = nil, pageTitle: String? = nil, audioUrl: String? = nil, videoId: String? = nil) {
+    public init(url: String, filename: String? = nil, referrer: String? = nil, cookies: [Cookie]? = nil, userAgent: String? = nil,
+                headers: [String: String]? = nil, kind: String? = nil, pageTitle: String? = nil, audioUrl: String? = nil, videoId: String? = nil,
+                grab: String? = nil, more: Bool? = nil, browserKeeps: Bool? = nil) {
         self.url = url
         self.filename = filename
         self.referrer = referrer
@@ -30,10 +37,42 @@ public struct IncomingDownload: Codable, Sendable, Hashable {
         self.pageTitle = pageTitle
         self.audioUrl = audioUrl
         self.videoId = videoId
+        self.grab = grab
+        self.more = more
+        self.browserKeeps = browserKeeps
+    }
+
+    private enum CodingKeys: String, CodingKey { case url, filename, referrer, cookies = "jar", userAgent, headers, kind, pageTitle, audioUrl, videoId, grab, more, browserKeeps }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = try c.decode(String.self, forKey: .url)
+        filename = try c.decodeIfPresent(String.self, forKey: .filename)
+        referrer = try c.decodeIfPresent(String.self, forKey: .referrer)
+        cookies = try c.decodeIfPresent([Cookie].self, forKey: .cookies) ?? CookieHeader.cookies(decoder, for: url)
+        userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent)
+        headers = try c.decodeIfPresent([String: String].self, forKey: .headers)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        pageTitle = try c.decodeIfPresent(String.self, forKey: .pageTitle)
+        audioUrl = try c.decodeIfPresent(String.self, forKey: .audioUrl)
+        videoId = try c.decodeIfPresent(String.self, forKey: .videoId)
+        grab = try c.decodeIfPresent(String.self, forKey: .grab)
+        more = try c.decodeIfPresent(Bool.self, forKey: .more)
+        browserKeeps = try c.decodeIfPresent(Bool.self, forKey: .browserKeeps)
     }
 
     public var context: RequestContext {
         RequestContext(referrer: referrer, cookies: cookies, userAgent: userAgent, headers: headers ?? [:])
+    }
+}
+
+/// What an older extension sends instead of `jar`: a bare header, for the address beside it.
+private struct CookieHeader: Decodable {
+    var cookies: String?
+
+    static func cookies(_ decoder: Decoder, for url: String) throws -> [Cookie]? {
+        guard let header = try CookieHeader(from: decoder).cookies, let url = URL(string: url) else { return nil }
+        return Cookie.header(header, for: url)
     }
 }
 
@@ -50,7 +89,9 @@ public struct PairRequest: Codable, Sendable, Hashable {
 public struct ServerStatus: Codable, Sendable, Hashable {
     public struct Features: Codable, Sendable, Hashable {
         public var media: Bool
-        public init(media: Bool) { self.media = media }
+        /// Whether this Mac plays AV1, so the extension takes such a copy only when it does.
+        public var av1: Bool
+        public init(media: Bool, av1: Bool = false) { self.media = media; self.av1 = av1 }
     }
 
     public var app = "komizo"
@@ -68,6 +109,8 @@ public struct ServerStatus: Codable, Sendable, Hashable {
 
 public enum ServerError: Error {
     case badRequest(String)
+    /// The user cancelled it in Komizo: nobody is to download it, so the browser is told it was taken.
+    case cancelled
     case listenFailed(String)
 }
 
@@ -77,12 +120,21 @@ public struct InspectRequest: Codable, Sendable, Hashable {
         public var url: String
         /// `file`, `hls` or `mpd`.
         public var kind: String
-        public var cookies: String?
+        public var cookies: [Cookie]?
 
-        public init(url: String, kind: String, cookies: String? = nil) {
+        public init(url: String, kind: String, cookies: [Cookie]? = nil) {
             self.url = url
             self.kind = kind
             self.cookies = cookies
+        }
+
+        private enum CodingKeys: String, CodingKey { case url, kind, cookies = "jar" }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            url = try c.decode(String.self, forKey: .url)
+            kind = try c.decode(String.self, forKey: .kind)
+            cookies = try c.decodeIfPresent([Cookie].self, forKey: .cookies) ?? CookieHeader.cookies(decoder, for: url)
         }
     }
 
@@ -102,18 +154,21 @@ public protocol ExtensionServerDelegate: AnyObject, Sendable {
     func server(_ server: ExtensionServer, approvePairing request: PairRequest) async -> Bool
     /// A download (or, with `media`, a media item) to add; returns its id.
     func server(_ server: ExtensionServer, receive download: IncomingDownload, media: Bool) async throws -> UUID
+    /// A link Komizo refused that the browser could not take back: its page is gone.
+    func server(_ server: ExtensionServer, lost download: IncomingDownload) async
     /// What each item is, as far as its first bytes or its playlist tell.
     func server(_ server: ExtensionServer, inspect request: InspectRequest) async -> [InspectedMedia]
 }
 
 public extension ExtensionServerDelegate {
+    func server(_ server: ExtensionServer, lost download: IncomingDownload) async {}
     func server(_ server: ExtensionServer, inspect request: InspectRequest) async -> [InspectedMedia] { [] }
 }
 
 /// The local HTTP server the browser extensions talk to, on the loopback interface only.
 ///
-/// Every write needs an `Origin` with an extension scheme, which a web page cannot forge; `/downloads` and
-/// `/media` also need the bearer token the app issued at pairing. `/status` is open so the extension can show
+/// Every write needs an `Origin` with an extension scheme, which a web page cannot forge; `/downloads`, `/media`
+/// and `/lost` also need the bearer token the app issued at pairing. `/status` is open so the extension can show
 /// whether the app is running.
 public final class ExtensionServer: @unchecked Sendable {
     public let requestedPort: UInt16
@@ -256,7 +311,7 @@ public final class ExtensionServer: @unchecked Sendable {
             struct Reply: Encodable { let token: String }
             return HTTPResponse(status: 200, json: Reply(token: token), origin: allowOrigin)
 
-        case ("POST", "/downloads"), ("POST", "/media"):
+        case ("POST", "/downloads"), ("POST", "/media"), ("POST", "/lost"):
             let media = request.path == "/media"
             if media, !lock.withLock({ _status.features.media }) { return .error(404, "Not available in this edition", origin: allowOrigin) }
             guard fromExtension else { return .error(403, "Only a browser extension may send downloads", origin: allowOrigin) }
@@ -268,10 +323,16 @@ public final class ExtensionServer: @unchecked Sendable {
                 return .error(400, "Only http and https links can be downloaded", origin: allowOrigin)
             }
             guard let delegate else { return .error(500, "No delegate", origin: allowOrigin) }
+            if request.path == "/lost" {
+                await delegate.server(self, lost: incoming)
+                return HTTPResponse(status: 204, origin: allowOrigin)
+            }
             do {
                 let id = try await delegate.server(self, receive: incoming, media: media)
                 struct Reply: Encodable { let id: String }
                 return HTTPResponse(status: 201, json: Reply(id: id.uuidString), origin: allowOrigin)
+            } catch ServerError.cancelled {
+                return HTTPResponse(status: 201, json: ["cancelled": true], origin: allowOrigin)
             } catch ServerError.badRequest(let message) {
                 return .error(400, message, origin: allowOrigin)
             } catch {

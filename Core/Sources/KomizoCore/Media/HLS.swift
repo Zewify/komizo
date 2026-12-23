@@ -7,6 +7,7 @@ public enum HLS {
         public var uri: URL
         public var bandwidth: Int
         public var resolution: String?
+        public var codecs: String?
         /// The `GROUP-ID` of the audio renditions this variant plays with, when the site keeps sound apart.
         public var audioGroup: String?
     }
@@ -96,7 +97,7 @@ public enum HLS {
             } else if let attrs = pendingVariant {
                 pendingVariant = nil
                 guard let uri = URL(string: line, relativeTo: base)?.absoluteURL else { continue }
-                variants.append(Variant(uri: uri, bandwidth: Int(attrs["BANDWIDTH"] ?? "") ?? 0, resolution: attrs["RESOLUTION"], audioGroup: attrs["AUDIO"]))
+                variants.append(Variant(uri: uri, bandwidth: Int(attrs["BANDWIDTH"] ?? "") ?? 0, resolution: attrs["RESOLUTION"], codecs: attrs["CODECS"], audioGroup: attrs["AUDIO"]))
             } else if let duration = pendingDuration {
                 pendingDuration = nil
                 guard let uri = URL(string: line, relativeTo: base)?.absoluteURL else { continue }

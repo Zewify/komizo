@@ -11,6 +11,8 @@ public struct InspectedMedia: Codable, Sendable, Hashable {
     public var audio: Bool?
     public var width: Int?
     public var height: Int?
+    /// The picture's codec, as the file or playlist names it: "avc1", "av01.0.08M.08".
+    public var codec: String?
     /// A live stream, which has no end to download to.
     public var live: Bool?
     /// Why Komizo could not read it (a refused or one-time link); a grab of it would fail the same way.
@@ -41,7 +43,10 @@ public enum MediaInspector {
                 let plan = try await StreamSource.plan(kind == "mpd" ? .mpd : .hls, url: url, fetcher: fetcher)
                 result.duration = plan.video.segments.reduce(0) { $0 + $1.duration }
                 result.video = true
-                if plan.audio != nil { result.audio = true }
+                if plan.audio != nil || plan.hasMuxedSound { result.audio = true }
+                result.width = plan.width
+                result.height = plan.height
+                result.codec = plan.codec
             } catch let failure as DownloadFailure where failure == StreamSource.liveStream {
                 result.live = true
             } catch let failure as DownloadFailure {
@@ -68,7 +73,7 @@ public enum MediaInspector {
             result.duration = probe.duration
             result.video = probe.hasVideo
             result.audio = probe.hasAudio
-            if probe.hasVideo { result.width = probe.width; result.height = probe.height }
+            if probe.hasVideo { result.width = probe.width; result.height = probe.height; result.codec = probe.codec }
         }
         return result
     }

@@ -52,6 +52,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    /// What was started but is still being found is not in the list yet: quitting waits for it, in sight, and then goes on
+    /// by itself. Not with `.terminateLater`: a quit from a block on the main queue then keeps the finding from ever ending.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.isFindingStarted else { return .terminateNow }
+        windows.showCatchPanel()
+        Task { if await model.settleStarted() { sender.terminate(nil) } }
+        return .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         model.flush()
     }

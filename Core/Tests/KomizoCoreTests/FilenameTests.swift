@@ -57,6 +57,7 @@ struct MediaNameTests {
         #expect(Filename.mediaName(pageTitle: "Facebook", url: hash, contentType: "video/mp4") == "Facebook.mp4")
         #expect(Filename.mediaName(pageTitle: nil, url: hash, contentType: "video/mp4") == "AQNT_ORrNM_72Ua5LDXwPUD13LZGcIJrDVl.mp4")
         #expect(Filename.mediaName(pageTitle: "  ", url: URL(string: "https://c.com/v/clip")!, contentType: "video/webm") == "clip.webm")
+        #expect(Filename.mediaName(pageTitle: "The end.", url: hash, contentType: "video/mp4") == "The end.mp4")
         #expect(Filename.mediaName(pageTitle: "A Clip", url: URL(string: "https://c.com/v/master.m3u8")!, contentType: nil) == "A Clip")
     }
 

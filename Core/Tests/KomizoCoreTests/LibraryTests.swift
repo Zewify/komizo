@@ -27,7 +27,7 @@ struct LibraryTests {
         download.size = 1000
         download.segments = [Segment(start: 0, end: 499, written: 100), Segment(start: 500, end: 999, written: 0)]
         download.state = .paused
-        download.context = RequestContext(referrer: "https://example.com/", cookies: "a=b", userAgent: "UA", headers: ["X-Test": "1"])
+        download.context = RequestContext(referrer: "https://example.com/", cookies: [Cookie(name: "a", value: "b", domain: "example.com")], userAgent: "UA", headers: ["X-Test": "1"])
         library.downloads.append(download)
         library.settings.pairedClients.append(PairedClient(client: "chrome", name: "Chrome", paired: Date()))
         try store.save(library)

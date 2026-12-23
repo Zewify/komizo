@@ -2,7 +2,7 @@ import Foundation
 
 /// What the first bytes of an MP4 say about it, without downloading it: its length and which tracks it carries.
 /// Enough to tell which of a page's files is the video being watched, and which video-only and audio-only files
-/// belong together. Reads `moov` (`mvhd`, each `trak`'s `tkhd` and `hdlr`, `mvex/mehd`) and, for a fragmented file
+/// belong together. Reads `moov` (`mvhd`, each `trak`'s `tkhd` and `hdlr`, `mvex/mehd`, the picture's `stsd`) and, for a fragmented file
 /// whose `mvhd` says nothing about length, the `sidx` index that follows it.
 public struct MP4Probe: Sendable, Hashable, Codable {
     public var duration: Double?
@@ -10,6 +10,8 @@ public struct MP4Probe: Sendable, Hashable, Codable {
     public var hasAudio: Bool
     public var width: Int
     public var height: Int
+    /// The picture's sample entry: "avc1", "hvc1", "av01", "vp09".
+    public var codec: String?
 
     /// How many bytes to fetch from the start of a file: room for a `moov` and its `sidx` in a streaming-ready file.
     public static let headLength: Int64 = 256 << 10
@@ -92,9 +94,17 @@ public struct MP4Probe: Sendable, Hashable, Codable {
         if handler == "soun" { probe.hasAudio = true }
         guard handler == "vide" else { return }
         probe.hasVideo = true
-        // tkhd ends with width and height as 16.16 fixed point.
-        if let tkhd = children.first(where: { $0.type == "tkhd" }), tkhd.end - 8 >= tkhd.body {
-            let width = Int(u32(bytes, tkhd.end - 8) >> 16), height = Int(u32(bytes, tkhd.end - 4) >> 16)
+        if probe.codec == nil, let minf = boxes(bytes, mdia.body, mdia.end).first(where: { $0.type == "minf" }),
+           let stbl = boxes(bytes, minf.body, minf.end).first(where: { $0.type == "stbl" }),
+           let stsd = boxes(bytes, stbl.body, stbl.end).first(where: { $0.type == "stsd" }), stsd.body + 8 <= stsd.end {
+            // Past its version and entry count, stsd is a list of boxes, each named after its codec.
+            probe.codec = boxes(bytes, stsd.body + 8, stsd.end).first?.type
+        }
+        // tkhd ends with a matrix of nine numbers, then width and height as 16.16 fixed point.
+        if let tkhd = children.first(where: { $0.type == "tkhd" }), tkhd.end - 44 >= tkhd.body {
+            var width = Int(u32(bytes, tkhd.end - 8) >> 16), height = Int(u32(bytes, tkhd.end - 4) >> 16)
+            // A phone's upright video is stored on its side, with a matrix that turns it a quarter: a and d are 0, b is not.
+            if u32(bytes, tkhd.end - 44) == 0, u32(bytes, tkhd.end - 28) == 0, u32(bytes, tkhd.end - 40) != 0 { swap(&width, &height) }
             if width * height > probe.width * probe.height { probe.width = width; probe.height = height }
         }
     }

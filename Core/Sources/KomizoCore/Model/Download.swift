@@ -1,38 +1,108 @@
 import Foundation
 
+/// A cookie with the scope the browser keeps it under, so it only goes where the browser would send it.
+public struct Cookie: Codable, Hashable, Sendable {
+    public var name: String
+    public var value: String
+    /// Without a leading dot.
+    public var domain: String
+    /// For `domain` itself and none of its subdomains.
+    public var hostOnly: Bool
+    public var path: String
+    /// Only over https. The extension also marks every cookie of an https address so: none goes out in the clear.
+    public var secure: Bool
+
+    public init(name: String, value: String, domain: String, hostOnly: Bool = true, path: String = "/", secure: Bool = false) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.hostOnly = hostOnly
+        self.path = path
+        self.secure = secure
+    }
+
+    /// The cookies of a bare `Cookie` header, from an older extension or library: nothing says which hosts share them,
+    /// so they are for the host of the address they came with alone, and only when that address is plainly written: every
+    /// reader, the browser included, has to take it for the same host.
+    public static func header(_ header: String, for url: URL) -> [Cookie] {
+        guard url.absoluteString.range(of: #"^https?://([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]+)?([/?#]|$)"#, options: [.regularExpression, .caseInsensitive]) != nil else { return [] }
+        return header.components(separatedBy: "; ").filter { !$0.isEmpty }.map { pair in
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            return Cookie(name: parts.count > 1 ? parts[0] : "", value: parts.last ?? "", domain: host(url), secure: url.scheme?.lowercased() == "https")
+        }
+    }
+
+    func goes(to url: URL) -> Bool {
+        let host = Self.host(url), path = url.path(percentEncoded: true)
+        guard host == domain || (!hostOnly && !domain.isEmpty && host.hasSuffix("." + domain)) else { return false }
+        guard !secure || Self.isSafe(url) else { return false }
+        return self.path == "/" || path == self.path || path.hasPrefix(self.path.hasSuffix("/") ? self.path : self.path + "/")
+    }
+
+    /// Whether nobody on the way can read a request: https, or this Mac's own addresses, which browsers count as safe too.
+    fileprivate static func isSafe(_ url: URL) -> Bool {
+        let host = host(url)
+        return url.scheme?.lowercased() == "https" || host == "localhost" || host.hasSuffix(".localhost") || host == "127.0.0.1" || host == "[::1]"
+    }
+
+    /// As the browser writes it in a cookie's domain: lower case, an IPv6 address in brackets.
+    private static func host(_ url: URL) -> String {
+        let host = (url.host ?? "").lowercased()
+        return host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+    }
+}
+
 /// What the browser knew when it handed a download over, so the engine can fetch the file as the browser would have.
 public struct RequestContext: Codable, Hashable, Sendable {
     public var referrer: String?
-    public var cookies: String?
+    public var cookies: [Cookie]?
     public var userAgent: String?
     public var headers: [String: String]
 
-    public init(referrer: String? = nil, cookies: String? = nil, userAgent: String? = nil, headers: [String: String] = [:]) {
+    // `cookies` was a bare header until 0.4.3; the new name keeps either version's library readable by the other.
+    private enum CodingKeys: String, CodingKey { case referrer, cookies = "jar", userAgent, headers }
+
+    public init(referrer: String? = nil, cookies: [Cookie]? = nil, userAgent: String? = nil, headers: [String: String] = [:]) {
         self.referrer = referrer
         self.cookies = cookies
         self.userAgent = userAgent
         self.headers = headers
     }
 
-    /// The headers every request for this download carries.
-    public var allHeaders: [String: String] {
+    /// The headers for a request to `url`. The only way to a request's headers, so that everything Komizo fetches (a file,
+    /// a sound track, a stream's pieces and keys, an address a redirect led to) gets the cookies of its own host.
+    public func headers(for url: URL) -> [String: String] {
         var all = headers
-        if let referrer { all["Referer"] = referrer }
-        if let cookies, !cookies.isEmpty { all["Cookie"] = cookies }
+        if let page = referer(for: url) { all["Referer"] = page }
+        let sent = (cookies ?? []).filter { $0.goes(to: url) }
+        if !sent.isEmpty { all["Cookie"] = sent.map { "\($0.name)=\($0.value)" }.joined(separator: "; ") }
         if let userAgent { all["User-Agent"] = userAgent }
         all["Accept-Encoding"] = "identity"
         return all
     }
 
-    /// The headers for a request to `url`: the site's cookies only go to the site they came from, never to a
-    /// CDN a redirect led to, as a browser would do.
-    public func headers(for url: URL, original: URL) -> [String: String] {
-        var all = allHeaders
-        if Self.host(url) != Self.host(original) { all["Cookie"] = nil }
-        return all
+    /// The page as a browser names it by default (`strict-origin-when-cross-origin`): its address to its own origin, the
+    /// origin alone to any other, and nothing from https to http.
+    private func referer(for url: URL) -> String? {
+        guard let referrer, var page = URLComponents(string: referrer), let scheme = page.scheme?.lowercased(), ["http", "https"].contains(scheme) else { return nil }
+        (page.user, page.password, page.fragment) = (nil, nil, nil)
+        let origin = { (scheme: String?, host: String?, port: Int?) in "\(scheme ?? "")://\(host ?? ""):\(port ?? (scheme == "https" ? 443 : 80))".lowercased() }
+        if origin(scheme, page.url?.host, page.port) == origin(url.scheme?.lowercased(), url.host, url.port) { return page.string }
+        guard scheme == "http" || Cookie.isSafe(url) else { return nil }
+        (page.path, page.query) = ("/", nil)
+        return page.string
     }
 
-    static func host(_ url: URL) -> String { (url.host ?? "").lowercased() }
+    /// The request a redirect asks for, with the cookies and the page's name for where it leads. Once a redirect has left
+    /// the cookies behind, the ones after it do not bring them back.
+    func redirected(_ request: URLRequest) -> URLRequest {
+        guard let url = request.url else { return request }
+        var next = request
+        let all = headers(for: url)
+        next.setValue(all["Referer"], forHTTPHeaderField: "Referer")
+        if request.value(forHTTPHeaderField: "Cookie") != nil { next.setValue(all["Cookie"], forHTTPHeaderField: "Cookie") }
+        return next
+    }
 }
 
 /// One byte range of a download, `start...end` inclusive, and how much of it has reached the disk.
@@ -143,6 +213,9 @@ public struct Download: Codable, Identifiable, Hashable, Sendable {
              partPath, finalPath, mediaDone, mediaTotal, mediaOffset, mediaTrack, folderBookmark, audioURL, media, mediaNote
     }
 
+    /// A library written by 0.4.3 or before.
+    private struct OldContext: Decodable { var cookies: String }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
@@ -153,6 +226,7 @@ public struct Download: Codable, Identifiable, Hashable, Sendable {
         folder = try c.decode(URL.self, forKey: .folder)
         size = try c.decodeIfPresent(Int64.self, forKey: .size)
         context = try c.decodeIfPresent(RequestContext.self, forKey: .context) ?? RequestContext()
+        if context.cookies == nil, let old = try? c.decode(OldContext.self, forKey: .context).cookies { context.cookies = Cookie.header(old, for: url) }
         state = try c.decodeIfPresent(DownloadState.self, forKey: .state) ?? .paused
         segments = try c.decodeIfPresent([Segment].self, forKey: .segments) ?? []
         resumable = try c.decodeIfPresent(Bool.self, forKey: .resumable) ?? false

@@ -6,7 +6,7 @@ struct TestedSitesView: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Video from websites").font(.headline)
-                Text("Play the video, then click the Komizo icon in your browser. The one you are watching is listed first, as Playing now.")
+                Text("Play the video, then click the Komizo icon in your browser. The one you are watching is on top, with one button to grab it.")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

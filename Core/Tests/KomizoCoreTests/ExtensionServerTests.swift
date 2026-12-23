@@ -7,6 +7,7 @@ final class RecordingDelegate: ExtensionServerDelegate, @unchecked Sendable {
     var approve = true
     var pairRequests: [PairRequest] = []
     var received: [(IncomingDownload, Bool)] = []
+    var refusal: ServerError?
     let id = UUID()
 
     func server(_ server: ExtensionServer, approvePairing request: PairRequest) async -> Bool {
@@ -16,8 +17,12 @@ final class RecordingDelegate: ExtensionServerDelegate, @unchecked Sendable {
 
     func server(_ server: ExtensionServer, receive download: IncomingDownload, media: Bool) async throws -> UUID {
         lock.withLock { received.append((download, media)) }
+        if let refusal { throw refusal }
         return id
     }
+
+    var lost: [IncomingDownload] = []
+    func server(_ server: ExtensionServer, lost download: IncomingDownload) async { lock.withLock { lost.append(download) } }
 
     var inspected: [InspectRequest] = []
     func server(_ server: ExtensionServer, inspect request: InspectRequest) async -> [InspectedMedia] {
@@ -57,6 +62,17 @@ struct ExtensionServerTests {
         #expect(json["app"] as? String == "komizo")
         #expect((json["features"] as? [String: Any])?["media"] as? Bool == true)
         #expect(json["paired"] as? Bool == false)
+    }
+
+    /// The extension takes an AV1 copy only when this Mac plays it.
+    @Test func statusSaysWhetherThisMacPlaysAV1() async throws {
+        for av1 in [true, false] {
+            let server = ExtensionServer(port: 0, token: token, status: ServerStatus(version: "0.1", features: .init(media: true, av1: av1)), delegate: delegate)
+            try server.start()
+            defer { server.stop() }
+            let (_, json) = try await send(server, "GET", "/status", origin: nil)
+            #expect((json["features"] as? [String: Any])?["av1"] as? Bool == av1)
+        }
     }
 
     @Test func pairingApprovedReturnsTheToken() async throws {
@@ -106,11 +122,40 @@ struct ExtensionServerTests {
         #expect(json["id"] as? String == delegate.id.uuidString)
         let received = try #require(delegate.received.first)
         #expect(received.0.url == "https://example.com/a.zip")
-        #expect(received.0.cookies == "s=1")
+        #expect(received.0.cookies == [Cookie(name: "s", value: "1", domain: "example.com", secure: true)])
         #expect(received.0.headers?["X-A"] == "1")
         #expect(received.1 == false)
         let (paired, _) = try await send(server, "GET", "/status", origin: nil)
         _ = paired
+    }
+
+    /// What the user cancels in Komizo is answered as taken, so the browser does not download it after all.
+    @Test func aRefusalAndACancelAreToldApart() async throws {
+        let server = try makeServer(media: true)
+        defer { server.stop() }
+        let body = #"{"url":"https://example.com/a.mp4","grab":"g1","more":true,"browserKeeps":true}"#
+        delegate.refusal = .badRequest("It is gone.")
+        let (refused, why) = try await send(server, "POST", "/media", body: body, bearer: token)
+        #expect(refused == 400 && why["error"] as? String == "It is gone.")
+        delegate.refusal = .cancelled
+        let (cancelled, answer) = try await send(server, "POST", "/media", body: body, bearer: token)
+        #expect(cancelled == 201 && answer["cancelled"] as? Bool == true)
+        let received = try #require(delegate.received.first).0
+        #expect(received.grab == "g1" && received.more == true && received.browserKeeps == true)
+    }
+
+    /// The browser could not take back a link Komizo refused: the same body and the same guards as handing it over.
+    @Test func aLinkNobodyHasAnyMoreIsToldToTheDelegate() async throws {
+        let server = try makeServer()
+        defer { server.stop() }
+        let body = #"{"url":"https://site.example/a.zip","pageTitle":"T"}"#
+        #expect(try await send(server, "POST", "/lost", body: body).0 == 401)
+        #expect(try await send(server, "POST", "/lost", body: body, origin: "https://site.example", bearer: token).0 == 403)
+        #expect(try await send(server, "POST", "/lost", body: #"{"url":"file:///etc/passwd"}"#, bearer: token).0 == 400)
+        #expect(delegate.lost.isEmpty)
+        #expect(try await send(server, "POST", "/lost", body: body, bearer: token).0 == 204)
+        #expect(delegate.lost.map(\.url) == ["https://site.example/a.zip"])
+        #expect(delegate.received.isEmpty)
     }
 
     @Test func rejectsNonHTTPURL() async throws {
@@ -174,7 +219,7 @@ struct ExtensionServerTests {
         let found = try JSONDecoder().decode([InspectedMedia].self, from: data)
         #expect(found.map(\.url) == ["https://v.example/a.mp4"], "the file URL never reaches the delegate")
         #expect(found.first?.duration == 6)
-        #expect(delegate.lock.withLock { delegate.inspected.first?.items.first?.cookies } == "s=1")
+        #expect(delegate.lock.withLock { delegate.inspected.first?.items.first?.cookies } == [Cookie(name: "s", value: "1", domain: "v.example", secure: true)])
     }
 
     @Test func tokenCanBeRotated() async throws {

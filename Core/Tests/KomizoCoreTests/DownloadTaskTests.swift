@@ -198,7 +198,7 @@ struct DownloadTaskTests {
         let elsewhere = URL(string: "http://localhost:\(server.port)/blob.bin")!
         server["/away"] = TestServer.Resource(data: Data(), headers: ["Location": elsewhere.absoluteString], status: 302)
         var download = download("/away")
-        download.context = RequestContext(cookies: "sid=abc", userAgent: "KomizoTest")
+        download.context = RequestContext(cookies: Cookie.header("sid=abc", for: server.baseURL), userAgent: "KomizoTest")
         let result = await run(download)
         #expect(result.state == .finished)
         #expect(try fileMatches(result))
@@ -209,7 +209,7 @@ struct DownloadTaskTests {
 
     @Test func contextHeadersReachEverySegment() async throws {
         var download = download()
-        download.context = RequestContext(cookies: "sid=abc", userAgent: "KomizoTest")
+        download.context = RequestContext(cookies: Cookie.header("sid=abc", for: server.baseURL), userAgent: "KomizoTest")
         _ = await run(download)
         let fetches = server.requests.filter { $0.headers["range"] != "bytes=0-0" }
         #expect(!fetches.isEmpty)

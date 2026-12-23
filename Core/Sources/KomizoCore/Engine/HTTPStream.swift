@@ -17,20 +17,20 @@ final class HTTPStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let lowWater = 256 << 10
 
     private let continuation: AsyncThrowingStream<Event, Error>.Continuation
-    private let original: URL
+    private let context: RequestContext
     private let lock = NSLock()
     private var unread = 0
     private var suspended: URLSessionTask?
 
-    private init(_ continuation: AsyncThrowingStream<Event, Error>.Continuation, original: URL) {
+    private init(_ continuation: AsyncThrowingStream<Event, Error>.Continuation, context: RequestContext) {
         self.continuation = continuation
-        self.original = original
+        self.context = context
     }
 
-    /// `original` is the URL the user gave: cookies are dropped on a redirect away from its host.
-    static func open(_ request: URLRequest, session: URLSession, original: URL) -> AsyncThrowingStream<Event, Error> {
+    /// `context` says which cookies a redirect may take along.
+    static func open(_ request: URLRequest, session: URLSession, context: RequestContext) -> AsyncThrowingStream<Event, Error> {
         AsyncThrowingStream { continuation in
-            let delegate = HTTPStream(continuation, original: original)
+            let delegate = HTTPStream(continuation, context: context)
             let task = session.dataTask(with: request)
             task.delegate = delegate
             continuation.onTermination = { _ in task.cancel() }
@@ -51,7 +51,7 @@ final class HTTPStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(Redirects.scrub(request, original: original))
+        completionHandler(context.redirected(request))
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
