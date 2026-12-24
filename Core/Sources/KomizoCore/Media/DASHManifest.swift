@@ -109,7 +109,7 @@ public enum DASHManifest {
             let timeline = templates.last { !$0.children("SegmentTimeline").isEmpty }?.children("SegmentTimeline").first
             let initialization = attrs["initialization"] ?? templates.last { !$0.children("Initialization").isEmpty }?.children("Initialization").first?["sourceURL"]
             guard let media = attrs["media"] else { throw ParseError.unsupported("a segment template with no media") }
-            let timescale = Double(attrs["timescale"] ?? "") ?? 1
+            let timescale = scale(attrs["timescale"])
             let startNumber = Int(attrs["startNumber"] ?? "") ?? 1
             var segments: [StreamSegment] = []
             func add(number: Int, time: Int64, length: Int64) {
@@ -119,8 +119,8 @@ public enum DASHManifest {
                 }
             }
             if let timeline {
-                var time: Int64 = 0, number = startNumber
-                let end = periodDuration.map { Int64(($0 * timescale).rounded()) }
+                var time: Int64 = 0, number = startNumber, count = 0
+                let end = periodDuration.map { ($0 * timescale).rounded() }
                 for s in timeline.children("S") {
                     guard let d = Int64(s["d"] ?? ""), d > 0 else { continue }
                     if let t = Int64(s["t"] ?? "") { time = t }
@@ -128,19 +128,20 @@ public enum DASHManifest {
                     if repeats < 0 {
                         // r = -1 repeats until the period ends.
                         guard let end else { throw ParseError.unsupported("an open-ended timeline") }
-                        repeats = max(0, Int((Double(end - time) / Double(d)).rounded(.up)) - 1)
+                        repeats = max(0, try pieces(of: d, in: end - Double(time)) - 1)
                     }
+                    guard repeats < maxPieces - count else { throw tooManyPieces }
+                    count += repeats + 1
                     for _ in 0...repeats {
                         add(number: number, time: time, length: d)
-                        time += d
-                        number += 1
+                        time &+= d
+                        number &+= 1
                     }
                 }
             } else {
                 guard let length = Int64(attrs["duration"] ?? ""), length > 0 else { throw ParseError.unsupported("a segment template with no duration") }
                 guard let periodDuration else { throw ParseError.unsupported("a stream with no length") }
-                let count = Int((periodDuration * timescale / Double(length)).rounded(.up))
-                for index in 0..<count { add(number: startNumber + index, time: Int64(index) * length, length: length) }
+                for index in 0..<(try pieces(of: length, in: periodDuration * timescale)) { add(number: startNumber &+ index, time: Int64(index) &* length, length: length) }
             }
             guard !segments.isEmpty else { throw ParseError.unsupported("an empty segment template") }
             let map = initialization.flatMap { URL(string: substitute($0, id: id, bandwidth: bandwidth, number: startNumber, time: 0), relativeTo: repBase)?.absoluteURL }
@@ -148,7 +149,7 @@ public enum DASHManifest {
         }
 
         if let list = levels.compactMap({ $0.children("SegmentList").first }).last {
-            let timescale = Double(list["timescale"] ?? "") ?? 1
+            let timescale = scale(list["timescale"])
             let length = Double(list["duration"] ?? "") ?? 0
             var segments: [StreamSegment] = []
             for (index, url) in list.children("SegmentURL").enumerated() {
@@ -166,6 +167,19 @@ public enum DASHManifest {
         // SegmentBase, or nothing at all: the representation is one file.
         return StreamTrack(segments: [StreamSegment(uri: repBase, duration: periodDuration ?? 0)])
     }
+
+    /// Two days of one-second pieces. The manifest only counts them, so nothing else ends the list.
+    private static let maxPieces = 200_000
+    private static let tooManyPieces = ParseError.unsupported("a list of more than \(maxPieces) pieces")
+
+    /// How many pieces of `length` it takes to fill `time`.
+    private static func pieces(of length: Int64, in time: Double) throws -> Int {
+        let count = (time / Double(length)).rounded(.up)
+        guard count <= Double(maxPieces) else { throw tooManyPieces }
+        return Int(max(0, count))
+    }
+
+    private static func scale(_ text: String?) -> Double { max(1, Double(UInt32(text ?? "") ?? 1)) }
 
     /// A node's own `BaseURL`, resolved against its parent's.
     private static func resolve(_ node: Node, against base: URL) -> URL {
@@ -185,7 +199,7 @@ public enum DASHManifest {
             let token = rest[after..<close]
             let parts = token.split(separator: "%", maxSplits: 1)
             let name = parts.first.map(String.init) ?? ""
-            let width = parts.count > 1 ? Int(parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "0d"))) ?? 0 : 0
+            let width = parts.count > 1 ? min(Int(parts[1].filter(\.isNumber)) ?? 0, 64) : 0
             func padded(_ value: String) -> String { String(repeating: "0", count: max(0, width - value.count)) + value }
             switch name {
             case "": out += "$"

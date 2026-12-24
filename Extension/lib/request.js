@@ -51,7 +51,7 @@
     return { ...(jar.length && { jar }), ...(anywhere.length && { cookies: cookieHeader(anywhere) }) };
   }
 
-  function buildDownloadBody({ url, filename, referrer, cookies, userAgent, pageTitle, kind, audioUrl, audioCookies, videoId, grab, more, browserKeeps }) {
+  function buildDownloadBody({ url, filename, referrer, cookies, userAgent, pageTitle, kind, audioUrl, audioCookies, videoId, grab, more, browserKeeps, id }) {
     const body = { url, ...cookieFields({ url, kind, cookies, audioUrl, audioCookies }) };
     if (audioUrl) body.audioUrl = audioUrl;
     if (videoId) body.videoId = String(videoId);
@@ -63,6 +63,7 @@
     if (grab) body.grab = grab;
     if (more) body.more = true;
     if (browserKeeps) body.browserKeeps = true;
+    if (id) body.id = id;
     return body;
   }
 

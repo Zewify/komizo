@@ -86,6 +86,36 @@ struct MP4ProbeTests {
         #expect(MP4Probe.read(Data("<html>".utf8)) == nil)
         #expect(MP4Probe.requiredLength(Data()) == nil)
     }
+
+    /// Any site may say anything in its numbers.
+    @Test func numbersThatCannotBeTrueAreSurvived() {
+        let huge = { (type: String) in Boxes.be32(1) + Data(type.utf8) + Boxes.be32(0x7FFF_FFFF) + Boxes.be32(.max) }
+        #expect(MP4Probe.read(Boxes.box("ftyp", Data()) + huge("moov")) == nil)
+        #expect(MP4Probe.requiredLength(Boxes.box("ftyp", Data()) + huge("moov")) ?? 0 > MediaInspector.maxHead)
+        #expect(MP4Probe.read(Boxes.box("moov", Boxes.mvhd(timescale: 1000, duration: 6000) + huge("trak")))?.duration == 6)
+    }
+
+    @Test(arguments: ["mvhd", "sidx", "mehd"]) func aBoxWithNothingInItAtTheVeryEndIsSurvived(_ type: String) {
+        let empty = Boxes.box(type, Data())
+        let file = switch type {
+        case "mvhd": Boxes.box("moov", empty)
+        case "sidx": Boxes.box("moov", Boxes.mvhd(timescale: 1000, duration: 0)) + empty
+        default: Boxes.box("moov", Boxes.mvhd(timescale: 1000, duration: 0) + Boxes.box("mvex", empty))
+        }
+        #expect(MP4Probe.read(file)?.duration == nil)
+    }
+
+    @Test func aLengthWithNoTimescaleIsNoLength() {
+        let mehd = Boxes.box("mvex", Boxes.box("mehd", Boxes.be32(0) + Boxes.be32(5)))
+        #expect(MP4Probe.read(Boxes.box("moov", Boxes.mvhd(timescale: 0, duration: 0) + mehd))?.duration == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func manySmallBoxesAreReadOnce() {
+        let many = (0..<20_000).reduce(into: Data()) { data, _ in data += Boxes.box("mvex", Boxes.box("mehd", Data(count: 8))) }
+        let started = ContinuousClock.now
+        #expect(MP4Probe.read(Boxes.box("moov", Boxes.mvhd(timescale: 1000, duration: 0) + many)) != nil)
+        #expect(started.duration(to: .now) < .seconds(10))
+    }
 }
 
 struct MediaInspectorTests {

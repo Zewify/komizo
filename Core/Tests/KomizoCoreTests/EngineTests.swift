@@ -251,7 +251,7 @@ struct EngineTests {
         try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
         try Fixtures.videoOnly(at: fixtures.appendingPathComponent("v.mp4"))
         try Fixtures.audioOnly(at: fixtures.appendingPathComponent("a.mp4"))
-        _ = try await Muxer.join(video: fixtures.appendingPathComponent("v.mp4"), audio: fixtures.appendingPathComponent("a.mp4"), into: fixtures.appendingPathComponent("both.mp4"))
+        _ = try await Muxer.join(video: [fixtures.appendingPathComponent("v.mp4")], audio: [fixtures.appendingPathComponent("a.mp4")], into: fixtures.appendingPathComponent("both.mp4"))
         server["/both.mp4"] = .init(data: try Data(contentsOf: fixtures.appendingPathComponent("both.mp4")), contentType: "video/mp4")
         server["/a.mp4"] = .init(data: try Data(contentsOf: fixtures.appendingPathComponent("a.mp4")), contentType: "audio/mp4")
         let engine = engine()
@@ -293,6 +293,104 @@ struct EngineTests {
         let id = engine.add(request)
         #expect(await eventually { engine.download(id)?.state == .finished && engine.download(id)?.mediaNote != nil })
         #expect(engine.download(id)?.mediaNote == "No sound: the site streams audio separately")
+    }
+
+    /// A stream with its sound apart, as long as `seconds`.
+    private func stream(_ path: String, seconds: Int, name: String) -> Download {
+        for kind in ["picture", "sound"] {
+            server["/\(kind).ts"] = .init(data: StreamRunsTests.fixture(kind + ".ts"))
+            server["\(path)/\(kind).m3u8"] = .init(data: Data(("#EXTM3U\n" + (0..<seconds).map { _ in "#EXT-X-DISCONTINUITY\n#EXTINF:1,\n/\(kind).ts\n" }.joined() + "#EXT-X-ENDLIST\n").utf8))
+        }
+        server[path + "/master.m3u8"] = .init(data: Data("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",DEFAULT=YES,URI=\"sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\npicture.m3u8\n".utf8))
+        return Download(url: server.url(path + "/master.m3u8"), kind: .hls, name: name, folder: folder)
+    }
+
+    private var files: [String] { ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted() }
+
+    private func expectLessons(_ lengths: [String: Double], in engine: DownloadEngine) async throws {
+        #expect(await eventually { engine.downloads.allSatisfy { !$0.state.isActive } })
+        #expect(engine.downloads.allSatisfy { $0.state == .finished }, "\(engine.downloads.map(\.state))")
+        #expect(files == lengths.keys.sorted())
+        for (name, length) in lengths {
+            let info = try #require(await MediaInfo.inspect(folder.appendingPathComponent(name)))
+            #expect(info.hasVideo && info.hasAudio && abs(info.duration - length) < 0.2, "\(name): \(info)")
+        }
+    }
+
+    @Test(.enabled(if: avAvailable, "needs a media session")) func namesThatDifferOnlyAfterADotShareNothing() async throws {
+        let engine = engine()
+        engine.add(stream("/one", seconds: 1, name: "Lesson 1.5"))
+        engine.add(stream("/two", seconds: 3, name: "Lesson 1.6"))
+        try await expectLessons(["Lesson 1.5.mp4": 1, "Lesson 1.6.mp4": 3], in: engine)
+    }
+
+    /// Names that become part of another download's: a video's picture is saved as "… (video)".
+    @Test func aNameAnotherDownloadUsesForItsPartsIsTaken() {
+        let engine = DownloadEngine(downloads: [], connections: 2, concurrent: 1, folder: folder, retryDelays: [])
+        engine.speedLimit = SpeedLimiter.minimum
+        engine.add(request("/a.bin"))   // the others wait for it
+        func add(_ name: String, _ kind: DownloadKind) -> Download {
+            engine.download(engine.add(Download(url: server.url("/b.bin"), kind: kind, name: name, folder: folder)))!
+        }
+        #expect(add("Talk", .hls).name == "Talk")
+        #expect(add("Talk (video)", .file).name == "Talk (video) 2")
+        #expect(add("talk (audio)", .file).name == "talk (audio) 2")
+        #expect(add("Other (video)", .file).name == "Other (video)")
+        #expect(add("Other", .mpd).name == "Other 2")
+        #expect(add("Clip 1.5", .dash).name == "Clip 1.5")
+        #expect(add("Clip 1.6", .dash).name == "Clip 1.6")
+        #expect(add("Clip.mp4", .dash).name == "Clip.mp4")
+        #expect(add("Clip", .dash).name == "Clip 2")
+        let parts = engine.downloads.flatMap { [$0.partPath!] + $0.trackPartPaths }
+        #expect(Set(parts).count == parts.count, "\(parts)")
+    }
+
+    @Test func removingADownloadThatIsOverLeavesTheNextOfItsNameAlone() throws {
+        var over = Download(url: server.url("/v.m3u8"), kind: .hls, name: "Talk", folder: folder)
+        over.state = .finished
+        var paused = Download(url: server.url("/v.m3u8"), kind: .hls, name: "Talk", folder: folder)
+        (paused.state, paused.mediaTrack, paused.partPath) = (.paused, 0, folder.appendingPathComponent("Talk.komizopart").path)
+        try paused.trackParts.video.prepare(size: nil)
+        let engine = DownloadEngine(downloads: [over, paused], connections: 2, concurrent: 2, folder: folder)
+        engine.remove(over.id, deleteFile: false)
+        #expect(files == ["Talk (video).komizopart"])
+        engine.cancel(paused.id)
+        #expect(files.isEmpty)
+        #expect(engine.download(paused.id)?.partPath == nil)
+    }
+
+    /// 0.5.1 cut the name at its last dot for a stream's two parts, so "Lesson 1.5" and "Lesson 1.6" shared them.
+    @Test(.enabled(if: avAvailable, "needs a media session")) func aStreamLeftBy051StartsAgainWhenItsPartsMayNotBeItsOwn() async throws {
+        let picture = StreamRunsTests.fixture("picture.ts"), size = Int64(picture.count)
+        func left(_ download: Download) throws -> Download {
+            var download = download
+            let own = PartFile(folder: folder, name: download.name), video = PartFile(folder: folder, name: (download.name as NSString).deletingPathExtension + " (video)")
+            for part in [own, video] { try part.prepare(size: nil) }
+            try video.write(picture + picture, at: 0)
+            (download.state, download.partPath, download.mediaTrack, download.mediaDone, download.mediaTotal, download.mediaOffset) = (.paused, own.url.path, 0, 1, 2, size)
+            download.segments = [Segment(start: 0, end: Int64.max - 1, written: size)]
+            return download
+        }
+        // "Lesson 1" has the same parts by right, and they may hold another's picture too.
+        let engine = DownloadEngine(downloads: [try left(stream("/one", seconds: 1, name: "Lesson 1.5")), try left(stream("/two", seconds: 3, name: "Lesson 1.6")),
+                                                try left(stream("/three", seconds: 2, name: "Lesson 1")), try left(stream("/four", seconds: 2, name: "Talk"))],
+                                    connections: 2, concurrent: 4, folder: folder, retryDelays: [0.05])
+        #expect(files == ["Lesson 1.5.komizopart", "Lesson 1.6.komizopart", "Lesson 1.komizopart", "Talk (video).komizopart", "Talk.komizopart"])
+        #expect(engine.downloads.map(\.mediaDone) == [nil, nil, nil, 1])
+        #expect(engine.downloads.map(\.bytesReceived) == [0, 0, 0, size])
+        engine.resumeAll()
+        try await expectLessons(["Lesson 1.5.mp4": 1, "Lesson 1.6.mp4": 3, "Lesson 1.mp4": 2, "Talk.mp4": 2], in: engine)
+    }
+
+    @Test func aVideoAndSoundPairLeftBy051LeavesNoPartBehind() throws {
+        var download = Download(url: server.url("/v.mp4"), kind: .dash, name: "Clip 1.5", folder: folder)
+        let own = PartFile(folder: folder, name: download.name), video = PartFile(folder: folder, name: "Clip 1 (video).mp4")
+        for part in [own, video] { try part.prepare(size: 9) }
+        (download.state, download.partPath, download.mediaTotal) = (.paused, own.url.path, 2)
+        let engine = DownloadEngine(downloads: [download], connections: 2, concurrent: 2, folder: folder)
+        #expect(files == ["Clip 1.5.komizopart"])
+        engine.cancel(download.id)
+        #expect(files.isEmpty)
     }
 
     @Test func changesAreReported() async throws {

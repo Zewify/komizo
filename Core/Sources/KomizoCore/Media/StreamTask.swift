@@ -30,6 +30,7 @@ public actor StreamTask {
             if paused || cancelled { task.cancel() }
             try await task.value
             running = nil
+            download.mediaRuns = [:]
             download.finished = Date()
             download.state = .finished
         } catch is CancellationError {
@@ -39,6 +40,7 @@ public actor StreamTask {
                 download.mediaDone = nil
                 download.mediaOffset = nil
                 download.mediaTrack = nil
+                download.mediaRuns = [:]
                 download.state = .cancelled
             } else {
                 download.state = .paused
@@ -80,7 +82,23 @@ public actor StreamTask {
         download.partPath = part.url.path
         download.mediaTrack = nil
         let skipping = part.length > 0 ? (download.mediaDone ?? 0) : 0
-        try await save(track, into: part, track: 0, skipping: skipping, resumeOffset: download.mediaOffset ?? 0, before: 0, total: track.segments.count)
+        let starts = try await save(track, into: part, track: 0, skipping: skipping, resumeOffset: download.mediaOffset ?? 0, before: 0, total: track.segments.count)
+        // Packed audio has no clock to start anew.
+        if !starts.isEmpty, track.fileExtension != "aac" {
+            do {
+                let output = download.folder.appendingPathComponent(Filename.available(download.joinedName, in: download.folder, ignoring: [part.url.lastPathComponent]))
+                if try await joinRuns(video: (part.url, track, starts), audio: nil, into: output) {
+                    part.remove()
+                    download.finalPath = output.path
+                    download.partPath = nil
+                    return
+                }
+            } catch let failure as DownloadFailure {
+                try Task.checkCancellation()
+                // Players that read a transport stream go on where its clock starts anew; the clips of an MP4 would be lost.
+                guard track.fileExtension == "ts" else { throw failure }
+            }
+        }
         let ext = track.fileExtension
         let finalName = download.name.hasSuffix("." + ext) ? download.name : download.name + "." + ext
         let destination = download.folder.appendingPathComponent(Filename.available(finalName, in: download.folder))
@@ -94,30 +112,36 @@ public actor StreamTask {
         let parts = download.trackParts
         let total = video.segments.count + audio.segments.count
         var track = download.mediaTrack ?? 0
-        // The video part went missing while paused: there is nothing to carry on from.
-        if track == 1 && parts.video.length == 0 { track = 0 }
+        // The video part went missing while paused, or 0.5.1 saved it and did not note its breaks: there is nothing to carry on from.
+        if track == 1 && (parts.video.length == 0 || download.mediaRuns[0, default: []].count != video.breaks.count) { track = 0 }
         if track == 0 {
             download.mediaTrack = 0
             let skipping = parts.video.length > 0 ? (download.mediaDone ?? 0) : 0
-            try await save(video, into: parts.video, track: 0, skipping: skipping, resumeOffset: download.mediaOffset ?? 0, before: 0, total: total)
+            download.mediaRuns[0] = try await save(video, into: parts.video, track: 0, skipping: skipping, resumeOffset: download.mediaOffset ?? 0, before: 0, total: total)
             download.mediaDone = video.segments.count
             download.mediaOffset = 0
         }
         download.mediaTrack = 1
         currentTrack = 1
         let audioSkipping = parts.audio.length > 0 ? max(0, (download.mediaDone ?? 0) - video.segments.count) : 0
-        try await save(audio, into: parts.audio, track: 1, skipping: audioSkipping, resumeOffset: download.mediaOffset ?? 0, before: video.segments.count, total: total)
+        let audioStarts = try await save(audio, into: parts.audio, track: 1, skipping: audioSkipping, resumeOffset: download.mediaOffset ?? 0, before: video.segments.count, total: total)
 
         // AVFoundation tells formats apart by extension, so each part is renamed to what it is before the join.
-        let stem = (download.name as NSString).deletingPathExtension
-        let videoFile = download.folder.appendingPathComponent(Filename.available("\(stem) (video).\(video.fileExtension)", in: download.folder))
+        let videoFile = download.folder.appendingPathComponent(Filename.available("\(parts.video.name).\(video.fileExtension)", in: download.folder))
         try FileManager.default.moveItem(at: parts.video.url, to: videoFile)
-        let audioFile = download.folder.appendingPathComponent(Filename.available("\(stem) (audio).\(audio.fileExtension)", in: download.folder))
+        let audioFile = download.folder.appendingPathComponent(Filename.available("\(parts.audio.name).\(audio.fileExtension)", in: download.folder))
         try FileManager.default.moveItem(at: parts.audio.url, to: audioFile)
         let ownPart = Filename.partName(for: download.name)
-        let output = download.folder.appendingPathComponent(Filename.available(stem + ".mp4", in: download.folder, ignoring: [ownPart]))
+        let output = download.folder.appendingPathComponent(Filename.available(download.joinedName, in: download.folder, ignoring: [ownPart]))
         do {
-            _ = try await Muxer.join(video: videoFile, audio: audioFile, into: output)
+            if try await !joinRuns(video: (videoFile, video, download.mediaRuns[0, default: []]), audio: (audioFile, audio, audioStarts), into: output) {
+                _ = try await Muxer.join(video: [videoFile], audio: [audioFile], into: output)
+            }
+        } catch where Task.isCancelled {
+            // Parts again: a resume goes on from them, and a cancel takes them away.
+            try? FileManager.default.moveItem(at: videoFile, to: parts.video.url)
+            try? FileManager.default.moveItem(at: audioFile, to: parts.audio.url)
+            throw CancellationError()
         } catch let failure as DownloadFailure {
             // The two parts stay next to each other, so nothing downloaded is lost.
             download.mediaTrack = nil
@@ -133,22 +157,51 @@ public actor StreamTask {
         download.mediaTotal = total
     }
 
-    private func save(_ stream: StreamTrack, into part: PartFile, track: Int, skipping: Int, resumeOffset: Int64, before: Int, total: Int) async throws {
-        currentTrack = track
-        try part.prepare(size: nil)
-        let downloader = SegmentDownloader(track: stream, fetcher: fetcher, partFile: part) { [weak self] done, _, offset in
-            Task { await self?.progressed(track: track, done: before + done, total: total, offset: offset) }
+    /// Joins a stream of several clips, each cut into a file of its own first, because AVFoundation reads a file with one
+    /// clock. False when it is one clip after all.
+    /// shortcut: needs the stream's size free once more while it joins; cut the tracks up as they are saved if that hurts.
+    private func joinRuns(video: (URL, StreamTrack, [Int64]), audio: (URL, StreamTrack, [Int64])?, into output: URL) async throws -> Bool {
+        guard !video.2.isEmpty || audio?.2.isEmpty == false else { return false }
+        // Its name is this download's own, so what an app that ended while it joined left behind goes first.
+        let folder = download.clipsFolder
+        try? FileManager.default.removeItem(at: folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let clips: [[URL]]
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            var split: [[URL]] = [[], []]
+            for (index, track) in [video, audio].enumerated() {
+                if let (file, track, starts) = track { split[index] = try await StreamRuns.split(file, of: track, at: starts, into: folder, named: "\(index)") }
+            }
+            clips = split
+        } catch let stopped as CancellationError {
+            throw stopped
+        } catch {
+            throw DownloadFailure("Could not take the stream's clips apart: \(error.localizedDescription)")
         }
-        try await downloader.run(skipping: skipping, resumeOffset: resumeOffset)
+        guard clips.contains(where: { $0.count > 1 }) else { return false }
+        _ = try await Muxer.join(video: clips[0], audio: clips[1], into: output)
+        return true
     }
 
-    /// `done`, `total` and `offset` arrive together, so what is saved is always a consistent pair, even if it
+    /// Returns where the track's breaks are in the part file.
+    private func save(_ stream: StreamTrack, into part: PartFile, track: Int, skipping: Int, resumeOffset: Int64, before: Int, total: Int) async throws -> [Int64] {
+        currentTrack = track
+        try part.prepare(size: nil)
+        let downloader = SegmentDownloader(track: stream, fetcher: fetcher, partFile: part) { [weak self] done, _, offset, starts in
+            Task { await self?.progressed(track: track, done: before + done, total: total, offset: offset, starts: starts) }
+        }
+        return try await downloader.run(skipping: skipping, resumeOffset: resumeOffset, runStarts: download.mediaRuns[track, default: []])
+    }
+
+    /// `done`, `total`, `offset` and `starts` arrive together, so what is saved always fits together, even if it
     /// trails the file by a batch; the resume truncates the file back to the offset.
-    private func progressed(track: Int, done: Int, total: Int, offset: Int64) {
+    private func progressed(track: Int, done: Int, total: Int, offset: Int64, starts: [Int64]) {
         guard track == currentTrack, download.state == .downloading else { return }
         download.mediaDone = done
         download.mediaTotal = total
         download.mediaOffset = offset
+        download.mediaRuns[track] = starts.isEmpty ? nil : starts
         download.segments = [Segment(start: 0, end: Int64.max - 1, written: offset)]
         emit()
     }
@@ -156,6 +209,6 @@ public actor StreamTask {
     private func emit() {
         onProgress(DownloadProgress(state: download.state, bytes: download.bytesReceived, total: nil, segments: download.segments,
                                     bytesPerSecond: 0, eta: nil, mediaDone: download.mediaDone, mediaTotal: download.mediaTotal,
-                                    mediaOffset: download.mediaOffset, mediaTrack: download.mediaTrack))
+                                    mediaOffset: download.mediaOffset, mediaTrack: download.mediaTrack, mediaRuns: download.mediaRuns))
     }
 }

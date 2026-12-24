@@ -23,10 +23,12 @@ public struct IncomingDownload: Codable, Sendable, Hashable {
     public var more: Bool?
     /// The browser downloads it itself when Komizo refuses.
     public var browserKeeps: Bool?
+    /// The extension's own name for it, to ask later what the user decided. It becomes the download's id.
+    public var id: UUID?
 
     public init(url: String, filename: String? = nil, referrer: String? = nil, cookies: [Cookie]? = nil, userAgent: String? = nil,
                 headers: [String: String]? = nil, kind: String? = nil, pageTitle: String? = nil, audioUrl: String? = nil, videoId: String? = nil,
-                grab: String? = nil, more: Bool? = nil, browserKeeps: Bool? = nil) {
+                grab: String? = nil, more: Bool? = nil, browserKeeps: Bool? = nil, id: UUID? = nil) {
         self.url = url
         self.filename = filename
         self.referrer = referrer
@@ -40,9 +42,10 @@ public struct IncomingDownload: Codable, Sendable, Hashable {
         self.grab = grab
         self.more = more
         self.browserKeeps = browserKeeps
+        self.id = id
     }
 
-    private enum CodingKeys: String, CodingKey { case url, filename, referrer, cookies = "jar", userAgent, headers, kind, pageTitle, audioUrl, videoId, grab, more, browserKeeps }
+    private enum CodingKeys: String, CodingKey { case url, filename, referrer, cookies = "jar", userAgent, headers, kind, pageTitle, audioUrl, videoId, grab, more, browserKeeps, id }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -59,6 +62,7 @@ public struct IncomingDownload: Codable, Sendable, Hashable {
         grab = try c.decodeIfPresent(String.self, forKey: .grab)
         more = try c.decodeIfPresent(Bool.self, forKey: .more)
         browserKeeps = try c.decodeIfPresent(Bool.self, forKey: .browserKeeps)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id)
     }
 
     public var context: RequestContext {
@@ -149,26 +153,41 @@ public struct InspectRequest: Codable, Sendable, Hashable {
     }
 }
 
+/// What became of a download the browser is holding on to.
+public enum CatchDecision: String, Codable, Sendable {
+    /// Its window is still open.
+    case waiting
+    /// Started: Komizo has it.
+    case taken
+    /// Cancelled or not known: the browser goes on with it.
+    case released
+    /// Komizo cannot download it, and says so in its window: the browser goes on with it, and lets Komizo know.
+    case refused
+}
+
 public protocol ExtensionServerDelegate: AnyObject, Sendable {
     /// Ask the user whether this browser may send downloads. Waits for the answer.
     func server(_ server: ExtensionServer, approvePairing request: PairRequest) async -> Bool
     /// A download (or, with `media`, a media item) to add; returns its id.
     func server(_ server: ExtensionServer, receive download: IncomingDownload, media: Bool) async throws -> UUID
-    /// A link Komizo refused that the browser could not take back: its page is gone.
+    /// A link Komizo gave back that the browser could not take: its page is gone, say.
     func server(_ server: ExtensionServer, lost download: IncomingDownload) async
+    /// What the user decided about each of these downloads, waiting a while until there is something to say about one.
+    func server(_ server: ExtensionServer, decisionsOn ids: [UUID]) async -> [UUID: CatchDecision]
     /// What each item is, as far as its first bytes or its playlist tell.
     func server(_ server: ExtensionServer, inspect request: InspectRequest) async -> [InspectedMedia]
 }
 
 public extension ExtensionServerDelegate {
     func server(_ server: ExtensionServer, lost download: IncomingDownload) async {}
+    func server(_ server: ExtensionServer, decisionsOn ids: [UUID]) async -> [UUID: CatchDecision] { [:] }
     func server(_ server: ExtensionServer, inspect request: InspectRequest) async -> [InspectedMedia] { [] }
 }
 
 /// The local HTTP server the browser extensions talk to, on the loopback interface only.
 ///
-/// Every write needs an `Origin` with an extension scheme, which a web page cannot forge; `/downloads`, `/media`
-/// and `/lost` also need the bearer token the app issued at pairing. `/status` is open so the extension can show
+/// Every write needs an `Origin` with an extension scheme, which a web page cannot forge; `/downloads`, `/media`,
+/// `/lost` and `/decision` also need the bearer token the app issued at pairing. `/status` is open so the extension can show
 /// whether the app is running.
 public final class ExtensionServer: @unchecked Sendable {
     public let requestedPort: UInt16
@@ -338,6 +357,17 @@ public final class ExtensionServer: @unchecked Sendable {
             } catch {
                 return .error(500, error.localizedDescription, origin: allowOrigin)
             }
+
+        case ("POST", "/decision"):
+            guard fromExtension else { return .error(403, "Only a browser extension may ask", origin: allowOrigin) }
+            guard request.headers["authorization"] == "Bearer \(token)" else { return .error(401, "Not paired", origin: allowOrigin) }
+            struct Question: Decodable { let ids: [String] }
+            guard let question = try? JSONDecoder().decode(Question.self, from: request.body) else { return .error(400, "Bad request", origin: allowOrigin) }
+            guard let delegate else { return .error(500, "No delegate", origin: allowOrigin) }
+            let decisions = await delegate.server(self, decisionsOn: question.ids.compactMap(UUID.init))
+            // Under the names they were asked by; one nobody knows is like one that was cancelled.
+            let named = question.ids.map { ($0, UUID(uuidString: $0).flatMap { decisions[$0] } ?? .released) }
+            return HTTPResponse(status: 200, json: ["decisions": Dictionary(named, uniquingKeysWith: { first, _ in first })], origin: allowOrigin)
 
         case ("POST", "/inspect"):
             if !lock.withLock({ _status.features.media }) { return .error(404, "Not available in this edition", origin: allowOrigin) }

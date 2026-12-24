@@ -69,12 +69,12 @@ async function setBadge(text, color) {
 
 // MARK: Talking to the app
 
-async function post(path, body) {
+async function post(path, body, signal) {
   const s = await settings();
   const headers = { 'Content-Type': 'application/json' };
   if (s.token) headers.Authorization = `Bearer ${s.token}`;
   try {
-    const response = await fetch(`${baseURL(s.port)}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+    const response = await fetch(`${baseURL(s.port)}${path}`, { method: 'POST', headers, body: JSON.stringify(body), signal });
     let json = null;
     try { json = await response.json(); } catch { /* empty body */ }
     return { ok: response.ok, status: response.status, json };
@@ -97,27 +97,26 @@ async function pair() {
 /// Sends a URL to the app, with the cookies of a click on it unless `cookies` says which: that is for an address the user
 /// picked on the page `referrer`, and only for one. Returns {ok, error}; `cancelled` when the user cancelled it in Komizo.
 /// Komizo opens its window with the request and answers when it knows whether it can take it.
-async function handOver(url, { filename, referrer, pageTitle, kind, audioUrl, audioCookies, videoId, cookies, grab, more, browserKeeps, lost } = {}) {
+async function handOver(url, { filename, referrer, pageTitle, kind, audioUrl, audioCookies, videoId, cookies, grab, more, browserKeeps, lost, id } = {}) {
   if (!KomizoRequest.isHTTP(url)) return { ok: false, error: 'Not an http link' };
   const s = await settings();
   if (!s.token) return { ok: false, error: 'Not connected to Komizo' };
   cookies ??= KomizoRequest.clickedCookies(await siteCookies(url), { url, page: referrer });
-  const body = KomizoRequest.buildDownloadBody({ url, filename, referrer, cookies, userAgent: navigator.userAgent, pageTitle, kind, audioUrl, audioCookies, videoId, grab, more, browserKeeps });
+  const body = KomizoRequest.buildDownloadBody({ url, filename, referrer, cookies, userAgent: navigator.userAgent, pageTitle, kind, audioUrl, audioCookies, videoId, grab, more, browserKeeps, id });
   const result = await post(lost ? '/lost' : kind ? '/media' : '/downloads', body);
   if (result.ok) return { ok: true, id: result.json && result.json.id, cancelled: !!(result.json && result.json.cancelled) };
   if (result.status === 401) await api.storage.local.set({ token: null });
   return { ok: false, status: result.status, error: (result.json && result.json.error) || `Komizo answered ${result.status || 'nothing'}` };
 }
 
-/// A link the user clicked. When Komizo refuses it, the page opens it itself, and the browser downloads it (`onCreated`).
-/// With the page gone by then nobody would, so Komizo is told, and keeps it for another try.
+/// A link the user clicked. Its page is answered at once: whatever comes of it, it is given back from here.
 async function takeLink({ url, referrer, pageTitle }, { tab, frameId }) {
+  if (!KomizoRequest.isHTTP(url)) return { ok: false };
   const about = { referrer: referrer || tab?.url, pageTitle: pageTitle || tab?.title || url };   // the app tells by the title that a person picked it
-  const result = await handOver(url, about);
-  if (result.status !== 400) return result;
-  const waiting = await api.tabs.sendMessage(tab?.id, { type: 'waiting', url }, { frameId }).catch(() => false);
-  if (!waiting) await handOver(url, { ...about, lost: true });
-  return result;
+  const held = { id: crypto.randomUUID(), url, about, tabId: tab?.id, frameId };
+  await hold(held);
+  handOver(url, { ...about, id: held.id }).then((result) => settle(held, result));
+  return { ok: true };
 }
 
 /// Sends a video's copies in turn, best first and under one id, so they share a window, until Komizo takes one. Returns {ok, copy} with the one it took, or the
@@ -139,6 +138,167 @@ async function grab({ copies, tabId, referrer, pageTitle }) {
   return refused || { ok: false, error: 'There is nothing to save' };
 }
 
+// MARK: Until the user has decided
+
+/// What was caught is the browser's until the user presses Start in Komizo: its own download waits, paused, and a clicked
+/// link is opened again. Kept in the storage, because this worker may sleep, and the browser quit, before that.
+const HELD = 'held-', TAKES = 30_000, GIVEN_BACK_FOR = 5 * 60_000, TOLD_WITHIN = 24 * 3600_000;
+const settling = new Set(), dropped = new Set();
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function hold(held) {
+  settling.add(held.id);
+  if (!dropped.has(held.id)) await api.storage.local.set({ [HELD + held.id]: held });
+}
+
+async function drop({ id }) {
+  dropped.add(id);
+  await api.storage.local.remove(HELD + id);
+}
+
+async function allHeld() {
+  return Object.entries(await api.storage.local.get(null)).flatMap(([key, held]) => (key.startsWith(HELD) && !dropped.has(held.id) ? [held] : []));
+}
+
+/// Waits for the user's decision and does as they say. `answer` is Komizo's to the hand-over, when this worker still has it.
+async function settle(held, answer = { ok: true }) {
+  settling.add(held.id);
+  const decision = !answer.ok ? (answer.status === 400 ? 'refused' : 'released') : answer.cancelled ? 'released' : await decided(held.id);
+  if (decision === 'taken' && held.download !== undefined) {
+    try { await api.downloads.cancel(held.download); } catch { /* already done */ }
+    try { await api.downloads.erase({ id: held.download, state: 'interrupted' }); } catch { /* fine */ }
+  }
+  if (decision === 'taken' || await giveBack({ ...held, refused: decision === 'refused' })) await drop(held);
+  settling.delete(held.id);
+}
+
+/// Everything that waits for a decision, and the one question about all of it: the browser opens six connections to
+/// Komizo at most, and a question is held.
+const undecided = new Map();
+let asking = null;
+
+/// 'taken' when the user pressed Start, 'released' when not, 'refused' when Komizo cannot download it.
+function decided(id) {
+  return new Promise((resolve) => {
+    undecided.set(id, resolve);
+    if (asking) asking.abort(); else ask();
+  });
+}
+
+async function ask() {
+  for (let misses = 0; undecided.size;) {
+    asking = new AbortController();
+    const { signal } = asking, ids = [...undecided.keys()];
+    // Answered as soon as one of them is decided, or after 20 seconds: the browser ends a worker that waits for 30.
+    const { ok, status, json } = await post('/decision', { ids }, signal);
+    if (signal.aborted) continue;   // another one has joined them
+    const decisions = ok && json?.decisions;
+    let all;
+    if (decisions) misses = 0;
+    else if (status === 404) all = 'taken';   // Komizo 0.5.1 does not say, and its Cancel means nobody downloads it
+    else if (++misses === 3) all = 'released';   // it has quit
+    else await pause(500);
+    for (const id of ids) {
+      const decision = all ?? (decisions && decisions[id]);
+      if (!decision || decision === 'waiting') continue;
+      undecided.get(id)(decision);
+      undecided.delete(id);
+    }
+  }
+  asking = null;
+}
+
+/// The browser downloads it as if Komizo were not there. True when that is over; what is kept for later says until when.
+async function giveBack(held) {
+  if (held.download !== undefined) {
+    try { await api.downloads.resume(held.download); } catch { /* it has finished, or the user has removed it */ }
+    return true;
+  }
+  // With `until` it was looked for before, and only Komizo has not heard of it.
+  if (!held.until && await openAgain(held)) return true;
+  const told = (await handOver(held.url, { ...held.about, lost: true })).ok;
+  if (dropped.has(held.id) || (told && !held.given)) return true;
+  // Told: the user may still allow the browser its download. Not told: Komizo hears of it when it runs again.
+  await hold({ ...held, told, until: told ? Date.now() + GIVEN_BACK_FOR : held.until ?? Date.now() + TOLD_WITHIN });
+  return false;
+}
+
+/// The last link opened again in each frame.
+const turns = new Map();
+
+/// Has its page click a link again, and says whether the browser has it now. Never opened from here: the browser takes a tab
+/// of ours for the user's own doing and sends the site's `SameSite=Strict` cookies, to an address a page chose.
+async function openAgain(held) {
+  const { url, tabId, frameId } = held, frame = `${tabId} ${frameId}`, before = turns.get(frame);
+  let next;
+  // One after the other: a page that opens a second file before the site has answered for the first drops the first.
+  turns.set(frame, new Promise((resolve) => { next = resolve; }));
+  await before;
+  const requests = follow(url);
+  try {
+    if (!held.given) {
+      held.given = Date.now();
+      await hold(held);   // before the browser starts it, so that it is not caught again
+      const clicked = await api.tabs.sendMessage(tabId, { type: 'clickAgain', url }, { frameId }).catch(() => false);
+      if (!clicked) { delete held.given; return false; }   // its page is gone, or has made way for another
+    }
+    return await browserHas(held, requests, next);
+  } finally {
+    requests.stop();
+    next();
+  }
+}
+
+/// An address to compare by: the browser turns http into https by itself, and does not always tell of the `#`.
+const plain = (url) => url?.split('#')[0].replace(/^http:/, 'https:');
+
+/// The browser's own requests for a link: the address they have come to, and whether the site has answered.
+function follow(url) {
+  const requests = new Map(), start = plain(url);
+  const events = [['onBeforeRequest', 'asked'], ['onResponseStarted', 'answered'], ['onErrorOccurred', 'failed']].flatMap(([name, state]) => {
+    const event = api.webRequest?.[name];
+    return event ? [[event, (d) => { if (plain(d.url) === start || requests.has(d.requestId)) requests.set(d.requestId, { url: d.url, tabId: d.tabId, state }); }]] : [];
+  });
+  for (const [event, note] of events) event.addListener(note, { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'other'] });
+  return { in: (tabId) => [...requests.values()].findLast((r) => r.tabId === tabId), stop() { for (const [event, note] of events) event.removeListener(note); } };
+}
+
+/// Whether the browser downloads a link opened again (`onCreated` drops it then) or shows it itself, as it does a PDF.
+/// The time runs from the site's answer, so a slow site is no loss. After it Chrome may still ask the user whether the
+/// page may download several files. `answered` lets the next link go.
+async function browserHas({ id, url, tabId, frameId }, requests, answered) {
+  for (let waited = 0; waited < TAKES;) {
+    await pause(200);
+    const shows = (await api.tabs.get(tabId).catch(() => null))?.url;   // asked every time, which also keeps this worker awake
+    const request = requests.in(tabId);
+    if (dropped.has(id)) return true;
+    if (request?.state === 'failed') return false;
+    if (request?.state === 'asked') continue;   // or it waits in the browser, which loads six files of a site at a time
+    if (request) answered();
+    if (frameId === 0 && plain(shows) === plain(request?.url ?? url)) return true;
+    if (frameId !== 0 && request && !(await api.tabs.sendMessage(tabId, { type: 'waiting', url }, { frameId }).catch(() => false))) return true;
+    waited += 200;
+  }
+  return !api.downloads;   // Safari does not say
+}
+
+/// The link the browser started this for, when it was given back: Komizo has nothing to do with it any more, unless it
+/// refused it (`refused`) and is told that the browser has it.
+async function givenBack(url) {
+  const held = (await allHeld()).filter((h) => h.given && plain(h.url) === plain(url)).sort((a, b) => b.given - a.given)[0];
+  if (held) await drop(held);
+  return held;
+}
+
+/// Goes on with what a worker before this one left waiting.
+async function settleHeld() {
+  for (const held of await allHeld()) {
+    if (settling.has(held.id)) continue;
+    if (Date.now() > held.until) drop(held);
+    else if (!held.told) settle(held);
+  }
+}
+
 // MARK: Which cookies go along
 
 async function siteCookies(url) {
@@ -155,10 +315,10 @@ const REQUESTS = { urls: ['<all_urls>'], types: ['xmlhttprequest', 'media', 'oth
 const sentCookies = new Map();
 if (api.webRequest?.onSendHeaders && api.webRequest.OnSendHeadersOptions?.EXTRA_HEADERS) {
   api.webRequest.onSendHeaders.addListener((details) => {
-    const { requestId, url } = details;
+    const { requestId, url, method } = details;
     const header = (details.requestHeaders || []).find((h) => h.name.toLowerCase() === 'cookie');
     sentCookies.delete(requestId);   // a redirect keeps the id
-    sentCookies.set(requestId, { url, from: askerOf(details), sent: header ? header.value : '', at: Date.now() });
+    sentCookies.set(requestId, { url, method, from: askerOf(details), sent: header ? header.value : '', at: Date.now() });
     if (sentCookies.size > 500) sentCookies.delete(sentCookies.keys().next().value);
   }, REQUESTS, ['requestHeaders', 'extraHeaders']);
 }
@@ -178,11 +338,13 @@ async function cookiesFor(url, asked, page) {
 
 if (api.downloads && api.downloads.onCreated) {
   api.downloads.onCreated.addListener(async (item) => {
+    if (item.byExtensionId || item.incognito) return;
+    const back = await givenBack(item.url);
+    if (back && !back.refused) return;
     const s = await settings();
     if (!s.capture || !s.token || !s.connected) return;
-    if (item.byExtensionId || item.incognito) return;
     const url = item.finalUrl || item.url;
-    if (!KomizoRequest.isHTTP(url)) return;
+    if (!KomizoRequest.isHTTP(url)) return;   // blob: and data: are in the browser alone
     if (!(await fetchStatus(s.port))) { await api.storage.local.set({ connected: false }); return; }
     const filename = item.filename ? item.filename.split(/[\\/]/).pop() : undefined;
     // Nothing says whether the user or a script started it, so it goes over with the cookies the browser sent. When that
@@ -190,12 +352,14 @@ if (api.downloads && api.downloads.onCreated) {
     const all = await siteCookies(url);
     const seen = [...sentCookies.values()].findLast((r) => r.url === url.split('#')[0]);
     if (!seen && all.length) return;
+    if (seen && seen.method !== 'GET') return;   // what a form sent cannot be asked for by address
     const cookies = seen ? KomizoRequest.browserCookies(all, { url, page: seen.from || item.referrer, from: [seen.from], sent: seen.sent }) : [];
-    const result = await handOver(url, { filename, referrer: item.referrer || undefined, cookies, browserKeeps: true });
-    if (result.ok) {
-      try { await api.downloads.cancel(item.id); } catch { /* already done */ }
-      try { await api.downloads.erase({ id: item.id }); } catch { /* fine */ }
-    }
+    const held = { id: crypto.randomUUID(), download: item.id };
+    await hold(held);
+    try { await api.downloads.pause(item.id); } catch { /* it has finished */ }
+    const [now] = await api.downloads.search({ id: item.id });
+    if (now?.state === 'complete') return drop(held);   // a small file: the browser has it already
+    await settle(held, await handOver(url, { filename, referrer: item.referrer || undefined, cookies, browserKeeps: true, id: held.id }));
   });
 }
 
@@ -509,7 +673,8 @@ api.runtime.onInstalled.addListener(() => { installMenus(); refreshStatus(); });
 api.runtime.onStartup && api.runtime.onStartup.addListener(() => { installMenus(); refreshStatus(); });
 if (api.alarms) {
   api.alarms.create(STATUS_ALARM, { periodInMinutes: 0.5 });
-  api.alarms.onAlarm.addListener((alarm) => { if (alarm.name === STATUS_ALARM) refreshStatus(); });
+  api.alarms.onAlarm.addListener((alarm) => { if (alarm.name === STATUS_ALARM) { refreshStatus(); settleHeld(); } });
 }
 refreshStatus();
+settleHeld();
 globalThis.komizo = { fetchStatus, pair, handOver, refreshStatus, settings };

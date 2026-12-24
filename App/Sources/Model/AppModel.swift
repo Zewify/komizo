@@ -100,12 +100,14 @@ final class AppModel {
     /// The one in the catch panel: those that need nothing more from the user let the others go first.
     var shown: PendingCatch? { pending.first { !$0.starting && $0.refusal == nil } ?? pending.first { $0.refusal != nil } ?? pending.first }
     @ObservationIgnored private var finding: [PendingCatch.ID: Task<PendingCatch, Error>] = [:]
-    /// How many are being found with no window, to start at once.
-    @ObservationIgnored private var findingUnasked = 0
+    /// Those being found with no window, to start at once.
+    @ObservationIgnored private var findingUnasked: Set<UUID> = []
     /// Grabs cancelled while the browser still had copies to offer.
     @ObservationIgnored private var cancelledGrabs: Set<String> = []
     /// Below the 30 seconds after which Chrome gives up on the extension's request, and the browser would download it as well.
     @ObservationIgnored var findingLimit: Duration = .seconds(25)
+    /// Below the same 30 seconds: how long the browser's question what the user decided is held open.
+    @ObservationIgnored var decisionLimit: Duration = .seconds(20)
     /// How long a refused copy waits for the next one before its reason is shown.
     @ObservationIgnored var nextCopyLimit: Duration = .seconds(5)
     /// Called when a catch arrives, so the window manager can show the panel.
@@ -348,7 +350,7 @@ final class AppModel {
     }
 
     /// Whether something the person started is still being found, and so is not in the list yet.
-    var isFindingStarted: Bool { findingUnasked > 0 || pending.contains(where: \.willStart) }
+    var isFindingStarted: Bool { !findingUnasked.isEmpty || pending.contains(where: \.willStart) }
 
     /// Before quitting: waits for that, saves the list, and lets the browser hear that Komizo has it. False when one was
     /// refused and nobody else downloads it, which the person must see first.
@@ -371,7 +373,8 @@ final class AppModel {
         Task { try? await settle(id, caught.incoming, media: caught.media) }
     }
 
-    /// Cancel, or closing the window before Start: whatever Komizo was finding out stops, and nobody downloads it.
+    /// Cancel, or closing the window before Start: whatever Komizo was finding out stops. The browser goes on with a download
+    /// caught from it (`decisionsOn`); what was sent on purpose nobody downloads.
     func dismissCatch(_ id: PendingCatch.ID) {
         if let caught = pending.first(where: { $0.id == id }), caught.stage == .finding, let grab = caught.incoming.grab { cancelledGrabs.insert(grab) }
         pending.removeAll { $0.id == id }
@@ -381,7 +384,7 @@ final class AppModel {
     @discardableResult
     private func start(_ caught: PendingCatch) -> Download.ID {
         pending.removeAll { $0.id == caught.id }
-        var download = Download(url: URL(string: caught.incoming.url)!, kind: caught.kind, name: caught.finalName, folder: caught.folder, context: caught.context)
+        var download = Download(id: caught.incoming.id ?? caught.id, url: URL(string: caught.incoming.url)!, kind: caught.kind, name: caught.finalName, folder: caught.folder, context: caught.context)
         download.media = caught.media
         download.audioURL = caught.incoming.audioUrl.flatMap(URL.init(string:))
         if caught.folder.standardizedFileURL != folder.standardizedFileURL {
@@ -561,18 +564,27 @@ extension AppModel: ExtensionServerDelegate {
     }
 
     func server(_ server: ExtensionServer, receive download: IncomingDownload, media: Bool) async throws -> UUID {
-        guard settings.askBeforeStarting else {
-            findingUnasked += 1
-            defer { findingUnasked -= 1 }
-            do {
-                return start(try await find(download, media: media).value)
-            } catch let failure as DownloadFailure {
-                throw ServerError.badRequest(failure.message)
+        let work: Task<UUID, Error>
+        if settings.askBeforeStarting {
+            // The window first: finding out what to download can take seconds.
+            guard let id = open(download, media: media) else { throw ServerError.cancelled }
+            work = Task { try await settle(id, download, media: media) }
+        } else {
+            let id = download.id ?? UUID()
+            findingUnasked.insert(id)
+            work = Task {
+                defer { findingUnasked.remove(id) }
+                do {
+                    return start(try await find(download, media: media).value)
+                } catch let failure as DownloadFailure {
+                    throw ServerError.badRequest(failure.message)
+                }
             }
         }
-        // The window first: finding out what to download can take seconds.
-        guard let id = open(download, media: media) else { throw ServerError.cancelled }
-        return try await settle(id, download, media: media)
+        // An extension that names it asks what became of it (`decisionsOn`). It is not kept waiting for a slow site: the
+        // browser opens six connections to Komizo at most.
+        if let id = download.id { return id }
+        return try await work.value
     }
 
     /// A link nobody has any more: its reason stays in the window for another try. When the window is not there (Komizo was
@@ -583,6 +595,22 @@ extension AppModel: ExtensionServerDelegate {
         } else if let id = open(download, media: false) {
             update(id) { $0.lost = true; $0.starting = !settings.askBeforeStarting }
             Task { try? await settle(id, download, media: false) }
+        }
+    }
+
+    /// What was started is in the list under the id the extension gave it, so the answer is right after a relaunch too.
+    func server(_ server: ExtensionServer, decisionsOn ids: [UUID]) async -> [UUID: CatchDecision] {
+        let until = ContinuousClock.now + decisionLimit
+        while true {
+            let started = Set(engine.downloads.map(\.id))
+            let decisions = Dictionary(ids.map { id -> (UUID, CatchDecision) in
+                if started.contains(id) { return (id, .taken) }
+                if findingUnasked.contains(id) { return (id, .waiting) }
+                guard let caught = pending.first(where: { $0.incoming.id == id }) else { return (id, .released) }
+                return (id, caught.refusal == nil ? .waiting : .refused)
+            }, uniquingKeysWith: { first, _ in first })
+            guard decisions.values.allSatisfy({ $0 == .waiting }), !ids.isEmpty, ContinuousClock.now < until else { return decisions }
+            try? await Task.sleep(for: .milliseconds(50))
         }
     }
 

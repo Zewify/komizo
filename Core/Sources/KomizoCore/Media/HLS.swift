@@ -1,7 +1,7 @@
 import Foundation
 
 /// Enough of the HLS playlist format (RFC 8216) to download a finished stream: master playlists with variants and
-/// their separate audio renditions, media playlists with segments, byte ranges, AES-128 keys and an fMP4 init segment.
+/// their separate audio renditions, media playlists with segments, byte ranges, AES-128 keys, fMP4 init segments and discontinuities.
 public enum HLS {
     public struct Variant: Hashable, Sendable {
         public var uri: URL
@@ -30,7 +30,7 @@ public enum HLS {
 
     public enum Playlist: Hashable, Sendable {
         case master([Variant], audio: [Rendition])
-        case media(segments: [StreamSegment], map: StreamSegment?, endList: Bool)
+        case media(StreamTrack, endList: Bool)
     }
 
     public enum ParseError: Error, Equatable {
@@ -46,14 +46,14 @@ public enum HLS {
 
         var variants: [Variant] = []
         var renditions: [Rendition] = []
-        var segments: [StreamSegment] = []
+        var track = StreamTrack(segments: [])
         var pendingVariant: [String: String]?
         var pendingDuration: Double?
         var pendingRange: (length: Int64, offset: Int64?)?
         /// Where the last byte-range segment ended, in which file: a range with no offset carries on from there.
         var lastRange: (uri: URL, end: Int64)?
         var key: Key?
-        var map: StreamSegment?
+        var map: StreamSegment?, discontinuity = false
         var endList = false
         var sequence = 0
 
@@ -81,10 +81,12 @@ public enum HLS {
                 pendingRange = byteRange(String(line.dropFirst("#EXT-X-BYTERANGE:".count)))
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 let attrs = attributes(String(line.dropFirst("#EXT-X-MAP:".count)))
-                map = attrs["URI"].flatMap { URL(string: $0, relativeTo: base)?.absoluteURL }.map { uri in
-                    let range = attrs["BYTERANGE"].flatMap(byteRange).map { ($0.offset ?? 0)...(($0.offset ?? 0) + $0.length - 1) }
+                map = try attrs["URI"].flatMap { URL(string: $0, relativeTo: base)?.absoluteURL }.map { uri in
+                    let range = try attrs["BYTERANGE"].flatMap(byteRange).map { try bytes($0.length, from: $0.offset ?? 0) }
                     return StreamSegment(uri: uri, range: range)
                 }
+            } else if line == "#EXT-X-DISCONTINUITY" {
+                discontinuity = true
             } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
                 sequence = Int(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)) ?? 0
             } else if line.hasPrefix("#EXT-X-ENDLIST") || line == "#EXT-X-PLAYLIST-TYPE:VOD" {
@@ -104,17 +106,23 @@ public enum HLS {
                 var range: ClosedRange<Int64>?
                 if let pending = pendingRange {
                     pendingRange = nil
-                    let start = pending.offset ?? (lastRange?.uri == uri ? lastRange!.end + 1 : 0)
-                    range = start...(start + pending.length - 1)
+                    let start = pending.offset ?? (lastRange?.uri == uri ? lastRange!.end &+ 1 : 0)
+                    range = try bytes(pending.length, from: start)
                     lastRange = (uri, range!.upperBound)
                 }
-                segments.append(StreamSegment(uri: uri, range: range, duration: duration, key: key, sequence: sequence))
-                sequence += 1
+                if track.segments.isEmpty {
+                    track.map = map
+                } else if discontinuity || map != (track.breaks.last?.map ?? track.map) {
+                    track.breaks.append(.init(segment: track.segments.count, map: map))
+                }
+                discontinuity = false
+                track.segments.append(StreamSegment(uri: uri, range: range, duration: duration, key: key, sequence: sequence))
+                sequence &+= 1   // the first is whatever the site says
             }
         }
         if !variants.isEmpty { return .master(variants, audio: renditions) }
-        guard !segments.isEmpty else { throw ParseError.noSegments }
-        return .media(segments: segments, map: map, endList: endList)
+        guard !track.segments.isEmpty else { throw ParseError.noSegments }
+        return .media(track, endList: endList)
     }
 
     /// The variant with the highest bandwidth.
@@ -135,6 +143,12 @@ public enum HLS {
         let parts = text.split(separator: "@", maxSplits: 1)
         guard let length = Int64(parts.first ?? ""), length > 0 else { return nil }
         return (length, parts.count > 1 ? Int64(parts[1]) : nil)
+    }
+
+    private static func bytes(_ length: Int64, from start: Int64) throws -> ClosedRange<Int64> {
+        let (end, overflow) = start.addingReportingOverflow(length - 1)
+        guard start >= 0, !overflow else { throw ParseError.notAPlaylist }
+        return start...end
     }
 
     /// `KEY=value,KEY2="quoted, value"` into a dictionary.

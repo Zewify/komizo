@@ -26,11 +26,15 @@
   window.addEventListener('pageshow', (event) => { if (event.persisted) loaded(Date.now()); });
 
   const address = location.href;
-  const handedOver = new Set();   // the links Komizo was asked to take, which this page takes back when it refuses them
+  const handedOver = new Map();   // the links Komizo was asked to take, which this page takes back when it does not
 
   // The popup asks for the page's own video sources, and its own name for itself.
   api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === 'waiting') sendResponse(handedOver.has(message.url));
+    if (message?.type === 'clickAgain') {
+      sendResponse(handedOver.has(message.url));
+      handedOver.get(message.url)?.click();
+    }
     if (!message || message.type !== 'scan') return false;
     const media = globalThis.KomizoMedia;
     let found = [];
@@ -56,9 +60,14 @@
     if (!KomizoLinks.isFileLink(href, anchor.hasAttribute('download'))) return;
     event.preventDefault();
     event.stopPropagation();
-    handedOver.add(href);
-    api.runtime.sendMessage({ type: 'download', url: href, referrer: location.href, pageTitle: document.title }).then((result) => {
-      if (!result || !result.ok) window.location.href = href;
-    }, () => { window.location.href = href; });
+    // The click it takes to give the link back, without the page's own scripts. In this frame, because the browser blocks a
+    // new window nobody clicked for just now.
+    const again = Object.assign(document.createElement('a'), { href, target: '_self', rel: anchor.rel, referrerPolicy: anchor.referrerPolicy });
+    if (anchor.hasAttribute('download')) again.download = anchor.download;
+    handedOver.set(href, again);
+    // Refused or cancelled, the background gives it back; only one that is not there cannot, and then the click is still fresh.
+    const here = () => { again.target = anchor.target || document.querySelector('base[target]')?.target || ''; again.click(); };
+    const ask = async () => api.runtime.sendMessage({ type: 'download', url: href, referrer: location.href, pageTitle: document.title });   // throws at once when the extension was reloaded
+    ask().then((result) => { if (!result?.ok) here(); }, here);
   }, true);
 })();

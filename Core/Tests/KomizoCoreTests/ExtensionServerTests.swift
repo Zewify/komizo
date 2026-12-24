@@ -24,6 +24,12 @@ final class RecordingDelegate: ExtensionServerDelegate, @unchecked Sendable {
     var lost: [IncomingDownload] = []
     func server(_ server: ExtensionServer, lost download: IncomingDownload) async { lock.withLock { lost.append(download) } }
 
+    var questions: [UUID] = []
+    func server(_ server: ExtensionServer, decisionsOn ids: [UUID]) async -> [UUID: CatchDecision] {
+        lock.withLock { questions += ids }
+        return [ids[0]: .taken]
+    }
+
     var inspected: [InspectRequest] = []
     func server(_ server: ExtensionServer, inspect request: InspectRequest) async -> [InspectedMedia] {
         lock.withLock { inspected.append(request) }
@@ -156,6 +162,23 @@ struct ExtensionServerTests {
         #expect(try await send(server, "POST", "/lost", body: body, bearer: token).0 == 204)
         #expect(delegate.lost.map(\.url) == ["https://site.example/a.zip"])
         #expect(delegate.received.isEmpty)
+    }
+
+    /// What the user decided is asked under the id the download came with, and only by the paired extension.
+    @Test func theExtensionAsksWhatTheUserDecided() async throws {
+        let server = try makeServer()
+        defer { server.stop() }
+        let id = UUID(), name = id.uuidString.lowercased(), other = UUID().uuidString.lowercased(), body = #"{"ids":["\#(name)","\#(other)","?"]}"#
+        #expect(try await send(server, "POST", "/decision", body: body).0 == 401)
+        #expect(try await send(server, "POST", "/decision", body: body, origin: "https://site.example", bearer: token).0 == 403)
+        #expect(try await send(server, "POST", "/decision", body: #"{"ids":1}"#, bearer: token).0 == 400)
+        #expect(delegate.questions.isEmpty)
+        let (code, json) = try await send(server, "POST", "/decision", body: body, bearer: token)
+        #expect(code == 200 && json["decisions"] as? [String: String] == [name: "taken", other: "released", "?": "released"], "one nobody knows is like one that was cancelled")
+        #expect(delegate.questions == [id, UUID(uuidString: other)!])
+        let download = #"{"url":"https://site.example/a.zip","id":"\#(id.uuidString.lowercased())"}"#
+        #expect(try await send(server, "POST", "/downloads", body: download, bearer: token).0 == 201)
+        #expect(delegate.received.first?.0.id == id)
     }
 
     @Test func rejectsNonHTTPURL() async throws {

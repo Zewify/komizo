@@ -29,9 +29,8 @@ public actor DashTask {
             emit()
             return download
         }
-        let stem = (download.name as NSString).deletingPathExtension
-        let videoPart = part(named: stem + " (video).mp4", url: download.url)
-        let audioPart = part(named: stem + " (audio).mp4", url: audioURL)
+        let videoPart = part(named: download.trackParts.video.name, url: download.url)
+        let audioPart = part(named: download.trackParts.audio.name, url: audioURL)
         download.mediaTotal = 2
         download.mediaDone = 0
         download.state = .downloading
@@ -87,7 +86,7 @@ public actor DashTask {
         let ownPart = Filename.partName(for: download.name)
         let output = download.folder.appendingPathComponent(Filename.available(download.name, in: download.folder, ignoring: [ownPart]))
         do {
-            _ = try await Muxer.join(video: URL(fileURLWithPath: v), audio: URL(fileURLWithPath: a), into: output)
+            _ = try await Muxer.join(video: [URL(fileURLWithPath: v)], audio: [URL(fileURLWithPath: a)], into: output)
             finishParts(finishedParts, keep: false)
             try? FileManager.default.removeItem(at: download.folder.appendingPathComponent(ownPart))
             download.finalPath = output.path

@@ -132,5 +132,37 @@ struct DASHManifestTests {
         #expect(DASHManifest.duration("PT0S") == 0)
         #expect(DASHManifest.duration("5S") == nil)
         #expect(DASHManifest.substitute("$RepresentationID$-$Number%03d$-$$-$Time$", id: "v1", bandwidth: "9", number: 7, time: 40) == "v1-007-$-40")
+        #expect(DASHManifest.substitute("$Number%010d$", id: "", bandwidth: "", number: 7, time: 0) == "0000000007")
+    }
+
+    /// The manifest only counts its pieces, so a short one can ask for any number of them.
+    @Test(.timeLimit(.minutes(1)), arguments: [
+        #"<SegmentTemplate media="$Number$.m4s" duration="1" timescale="4000000000"/>"#,
+        #"<SegmentTemplate media="$Number$.m4s"><SegmentTimeline><S t="0" d="1" r="9223372036854775807"/></SegmentTimeline></SegmentTemplate>"#,
+        #"<SegmentTemplate media="$Number$.m4s" timescale="4000000000"><SegmentTimeline><S t="0" d="1" r="-1"/></SegmentTimeline></SegmentTemplate>"#,
+        #"<SegmentTemplate media="$Number$.m4s"><SegmentTimeline><S t="-9223372036854775808" d="1" r="-1"/></SegmentTimeline></SegmentTemplate>"#,
+        #"<SegmentTemplate media="$Number$.m4s"><SegmentTimeline><S d="1" r="150000"/><S d="1" r="150000"/></SegmentTimeline></SegmentTemplate>"#,
+    ]) func aStreamOfEndlessPiecesIsRefused(_ template: String) {
+        #expect(throws: DASHManifest.ParseError.unsupported("a list of more than 200000 pieces")) { try plan(Self.video(template)) }
+    }
+
+    @Test(arguments: [
+        #"<SegmentTemplate media="$Number$.m4s" startNumber="9223372036854775807"><SegmentTimeline><S t="9223372036854775807" d="9223372036854775807" r="2"/></SegmentTimeline></SegmentTemplate>"#,
+        #"<SegmentTemplate media="$Number$.m4s" startNumber="9223372036854775807" duration="1"/>"#,
+        #"<SegmentTemplate media="$Number$.m4s" duration="1" timescale="-1"/>"#,
+        #"<SegmentTemplate media="$Number$.m4s" duration="1" timescale="1e300"/>"#,
+        #"<SegmentTemplate media="$Number$.m4s" duration="1" timescale="0"/>"#,
+        #"<SegmentTemplate media="$Number%0999999999999d$.m4s" duration="1"/>"#,
+    ]) func numbersThatCannotBeTrueAreSurvived(_ template: String) throws {
+        #expect(try plan(Self.video(template)).video.segments.count > 0)
+    }
+
+    @Test func aPeriodThatEndsBeforeItBeginsHasNoPieces() {
+        let xml = Self.video(#"<SegmentTemplate media="$Number$.m4s" duration="1"/>"#).replacingOccurrences(of: "<Period>", with: #"<Period start="PT99S">"#)
+        #expect(throws: DASHManifest.ParseError.self) { try plan(xml) }
+    }
+
+    static func video(_ template: String) -> String {
+        #"<MPD type="static" mediaPresentationDuration="PT3S"><Period><AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">\#(template)<Representation id="v" bandwidth="1"/></AdaptationSet></Period></MPD>"#
     }
 }

@@ -17,6 +17,7 @@ struct CatchPanel: View {
                         if pending.refusal != nil { Text(pending.name).lineLimit(2) }
                         Text(pending.incoming.url).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         status(of: pending).font(.caption)
+                        if pending.lost, pending.refusal == nil { Text("Your browser could not take it back.").font(.caption) }
                     }
                 }
                 if pending.refusal == nil {

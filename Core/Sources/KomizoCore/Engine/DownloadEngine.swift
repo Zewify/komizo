@@ -36,6 +36,7 @@ public final class DownloadEngine {
             if download.state.isRunning { download.state = .paused }
             return download
         }
+        clearFormerParts()
         pump()
     }
 
@@ -94,12 +95,40 @@ public final class DownloadEngine {
         return download.id
     }
 
-    /// Makes the name unique in its folder and creates its empty part file, so no other download can take it.
+    /// Makes the name unique in its folder and creates its empty part file, so no other download can take it. The parts a
+    /// name stands for may not be on the disk yet, so they are compared with those of the other downloads.
     private func claimName(_ download: inout Download) {
-        download.name = Filename.available(download.name, in: download.folder)
+        var named = download
+        let held = Set(downloads.flatMap(\.heldPaths).map { $0.lowercased() })   // a Mac's disk takes "a" and "A" for one name
+        download.name = Filename.available(download.name, in: download.folder) { name in
+            named.name = name
+            named.partPath = PartFile(folder: named.folder, name: name).url.path
+            return held.isDisjoint(with: named.heldPaths.map { $0.lowercased() })
+        }
         let part = PartFile(folder: download.folder, name: download.name)
         try? part.prepare(size: nil)
         download.partPath = part.url.path
+    }
+
+    /// Unfinished downloads 0.5.1 left with parts that another may have written to as well start again, and so does any
+    /// whose parts have that name by right.
+    private func clearFormerParts() {
+        let exists = FileManager.default.fileExists(atPath:)
+        var cleared = Set<String>()
+        for index in downloads.indices where !downloads[index].formerTrackPartPaths.isEmpty {
+            let begun = downloads[index].kind == .dash ? downloads[index].mediaTotal != nil : downloads[index].mediaTrack != nil
+            guard begun, !downloads[index].heldPaths.isEmpty, downloads[index].state != .finished, downloads[index].state != .cancelled else { continue }
+            Self.resolveFolder(&downloads[index])
+            guard !downloads[index].trackPartPaths.contains(where: exists) else { continue }
+            cleared.formUnion(downloads[index].formerTrackPartPaths.filter(exists))
+        }
+        guard !cleared.isEmpty else { return }
+        for path in cleared { try? FileManager.default.removeItem(atPath: path) }
+        for index in downloads.indices where !downloads[index].heldPaths.isEmpty && !cleared.isDisjoint(with: downloads[index].formerTrackPartPaths + downloads[index].trackPartPaths) {
+            (downloads[index].mediaTrack, downloads[index].mediaDone, downloads[index].mediaOffset) = (nil, nil, nil)
+            downloads[index].mediaRuns = [:]
+            downloads[index].segments = []
+        }
     }
 
     /// A folder chosen for this download alone comes with a security-scoped bookmark; the sandbox only lets the app
@@ -132,7 +161,7 @@ public final class DownloadEngine {
         if deleteFile, let path = download.finalPath {
             try? FileManager.default.removeItem(atPath: path)
         }
-        for part in [download.partPath].compactMap({ $0 }) + download.trackPartPaths {
+        for part in download.heldPaths {
             try? FileManager.default.removeItem(atPath: part)
         }
         downloads.remove(at: index)
@@ -158,8 +187,10 @@ public final class DownloadEngine {
               downloads[index].state != .finished else { return }
         // A download that failed or was cancelled gave its part file up; another download may hold the name now.
         if downloads[index].partPath == nil {
-            Self.resolveFolder(&downloads[index])
-            claimName(&downloads[index])
+            var download = downloads[index]
+            Self.resolveFolder(&download)
+            claimName(&download)
+            downloads[index] = download
         }
         downloads[index].state = .queued
         changed()
@@ -173,7 +204,8 @@ public final class DownloadEngine {
         if let task = tasks[id] {
             Task { await task.cancel() }
         } else if downloads[index].state != .finished {
-            for part in [downloads[index].partPath].compactMap({ $0 }) + downloads[index].trackPartPaths { try? FileManager.default.removeItem(atPath: part) }
+            for part in downloads[index].heldPaths { try? FileManager.default.removeItem(atPath: part) }
+            downloads[index].partPath = nil
             downloads[index].segments = []
             downloads[index].mediaTrack = nil
             downloads[index].state = .cancelled
@@ -243,6 +275,7 @@ public final class DownloadEngine {
         downloads[index].mediaTotal = progress.mediaTotal
         downloads[index].mediaOffset = progress.mediaOffset
         downloads[index].mediaTrack = progress.mediaTrack
+        downloads[index].mediaRuns = progress.mediaRuns
         if downloads[index].state.isRunning || progress.state.isRunning {
             downloads[index].state = progress.state
         }

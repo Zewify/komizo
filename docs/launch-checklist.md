@@ -34,8 +34,9 @@ What is left before Komizo can ship. Tick items here rather than tracking them e
 - [x] Grabber: which item is which (0.5.1, 2026-12-24): the popup shows the video on screen with one button that takes the sharpest copy this Mac plays, and the other videos and copies behind a closed line.
 - [x] The Download window opens with the click (0.5.1) and fills in the name, size or reason when they are known.
 - [x] Cookies go only where the browser would send them (0.5.1), and nothing happens in private windows.
-- [ ] Next release: a playlist that joins an intro to the video (TED) loses about the last 3.5 s of it; join per `EXT-X-DISCONTINUITY` run in `Muxer`.
-- [ ] Next release: whether Cancel in the Download window hands a caught download back to the browser; today nobody downloads it.
+- [x] A playlist of several clips (TED's intro and talk) is saved to its end, each `EXT-X-DISCONTINUITY` run joined by itself (2026-12-24, after 0.5.1).
+- [x] Cancel in the Download window hands a caught download back to the browser (2026-12-24, after 0.5.1).
+  Checked in Chrome for Testing, not in Safari.
 - [ ] Grabber: Facebook names. The page title is "Facebook" when signed in, so files are "Facebook <video id>.mp4"; the caption is only in the crawler-served page. Decide whether to fetch the caption (one more page load as a crawler) or let the user rename in the panel.
 - [x] Grabber: YouTube is out of scope. Its streams are DASH with signed, throttled, frequently re-encrypted URLs that need a maintained extractor (yt-dlp carries thousands of lines for it). The popup says "Komizo does not save video from YouTube." instead of listing pieces that would not play (2026-10-17).
 - [ ] Notifications when a download finishes.

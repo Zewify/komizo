@@ -13,9 +13,10 @@ public struct DownloadProgress: Sendable, Hashable {
     public var mediaTotal: Int?
     public var mediaOffset: Int64?
     public var mediaTrack: Int?
+    public var mediaRuns: [Int: [Int64]]
 
     public init(state: DownloadState, bytes: Int64, total: Int64?, segments: [Segment], bytesPerSecond: Double, eta: TimeInterval?,
-                mediaDone: Int? = nil, mediaTotal: Int? = nil, mediaOffset: Int64? = nil, mediaTrack: Int? = nil) {
+                mediaDone: Int? = nil, mediaTotal: Int? = nil, mediaOffset: Int64? = nil, mediaTrack: Int? = nil, mediaRuns: [Int: [Int64]] = [:]) {
         self.state = state
         self.bytes = bytes
         self.total = total
@@ -26,6 +27,7 @@ public struct DownloadProgress: Sendable, Hashable {
         self.mediaTotal = mediaTotal
         self.mediaOffset = mediaOffset
         self.mediaTrack = mediaTrack
+        self.mediaRuns = mediaRuns
     }
 }
 

@@ -39,7 +39,9 @@ struct HLSParserTests {
         seg12.m4s
         #EXT-X-ENDLIST
         """
-        guard case .media(let segments, let map, let endList) = try HLS.parse(text, base: base) else { Issue.record("not media"); return }
+        guard case .media(let track, let endList) = try HLS.parse(text, base: base) else { Issue.record("not media"); return }
+        let segments = track.segments, map = track.map
+        #expect(track.breaks.isEmpty)
         #expect(endList)
         #expect(map?.uri == URL(string: "https://cdn.example/v/init.mp4"))
         #expect(map?.range == nil)
@@ -98,9 +100,60 @@ struct HLSParserTests {
         other.mp4
         #EXT-X-ENDLIST
         """
-        guard case .media(let segments, let map, _) = try HLS.parse(text, base: base) else { Issue.record("not media"); return }
+        guard case .media(let track, _) = try HLS.parse(text, base: base) else { Issue.record("not media"); return }
+        let segments = track.segments, map = track.map
         #expect(map?.range == 0...99)
         #expect(segments.map(\.range) == [100...599, 600...899, 0...49])
+    }
+
+    @Test func rangesThatCannotBeAreNoPlaylist() throws {
+        let max = Int64.max
+        for ranges in [["2@\(max)"], ["5@-9"], ["1@\(max)", "5"], ["\(max)@\(max)"]] {
+            let text = "#EXTM3U\n" + ranges.map { "#EXTINF:4,\n#EXT-X-BYTERANGE:\($0)\nall.mp4\n" }.joined() + "#EXT-X-ENDLIST\n"
+            #expect(throws: HLS.ParseError.notAPlaylist, "\(ranges)") { try HLS.parse(text, base: base) }
+        }
+        #expect(throws: HLS.ParseError.notAPlaylist) { try HLS.parse("#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"9@\(max)\"\n#EXTINF:4,\na.mp4\n#EXT-X-ENDLIST\n", base: base) }
+    }
+
+    @Test func aSequenceNumberMayBeAnything() throws {
+        for number in [Int.max, -1, Int.min] {
+            guard case .media(let track, _) = try HLS.parse("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:\(number)\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXT-X-ENDLIST\n", base: base) else { Issue.record("not media"); return }
+            #expect(track.segments.count == 2)
+            for segment in track.segments { #expect(SegmentDownloader.sequenceIV(segment.sequence).count == 16) }
+        }
+    }
+
+    @Test func anIVOfTheWrongLengthIsRefused() {
+        #expect(throws: DownloadFailure.self) { try SegmentDownloader.decrypt(Data(count: 32), key: Data(count: 16), iv: Data([1])) }
+    }
+
+    @Test func aDiscontinuityOrANewInitSegmentStartsARun() throws {
+        let text = """
+        #EXTM3U
+        #EXT-X-DISCONTINUITY-SEQUENCE:4
+        #EXT-X-DISCONTINUITY
+        #EXT-X-MAP:URI="intro.mp4"
+        #EXTINF:3,
+        a.m4s
+        #EXT-X-DISCONTINUITY
+        #EXT-X-MAP:URI="talk.mp4"
+        #EXTINF:6,
+        b.m4s
+        #EXT-X-MAP:URI="talk.mp4"
+        #EXTINF:6,
+        c.m4s
+        #EXT-X-DISCONTINUITY
+        #EXTINF:6,
+        d.m4s
+        #EXT-X-MAP:URI="end.mp4"
+        #EXTINF:6,
+        e.m4s
+        #EXT-X-ENDLIST
+        """
+        guard case .media(let track, _) = try HLS.parse(text, base: base) else { Issue.record("not media"); return }
+        #expect(track.map?.uri.lastPathComponent == "intro.mp4")
+        #expect(track.breaks.map(\.segment) == [1, 3, 4])
+        #expect(track.breaks.map { $0.map?.uri.lastPathComponent } == ["talk.mp4", "talk.mp4", "end.mp4"])
     }
 
     @Test func notAPlaylistThrows() {
@@ -122,11 +175,11 @@ struct SegmentDownloaderTests {
 
     /// Resolves the playlist the way a download does, then saves its video track into `part`.
     func save(_ path: String, into part: PartFile, parallel: Int = 4, retryDelays: [TimeInterval] = DownloadTask.defaultRetryDelays,
-              skipping: Int = 0, resumeOffset: Int64 = 0, onProgress: @escaping @Sendable (Int, Int, Int64) -> Void = { _, _, _ in }) async throws -> StreamTrack {
+              skipping: Int = 0, resumeOffset: Int64 = 0, runStarts: [Int64] = [], onProgress: @escaping @Sendable (Int, Int, Int64) -> Void = { _, _, _ in }) async throws -> StreamTrack {
         let fetcher = MediaFetcher(context: RequestContext(), session: .shared, retryDelays: retryDelays)
         let plan = try await StreamSource.plan(.hls, url: server.url(path), fetcher: fetcher)
-        let downloader = SegmentDownloader(track: plan.video, fetcher: fetcher, partFile: part, parallel: parallel, onProgress: onProgress)
-        try await downloader.run(skipping: skipping, resumeOffset: resumeOffset)
+        let downloader = SegmentDownloader(track: plan.video, fetcher: fetcher, partFile: part, parallel: parallel) { done, total, offset, _ in onProgress(done, total, offset) }
+        try await downloader.run(skipping: skipping, resumeOffset: resumeOffset, runStarts: runStarts)
         return plan.video
     }
 
@@ -224,6 +277,25 @@ struct SegmentDownloaderTests {
         try part.write(a + Data("BB".utf8), at: 0)   // the second segment was half written when the app died
         _ = try await save("/media.m3u8", into: part, skipping: 1, resumeOffset: 4)
         #expect(try Data(contentsOf: part.url) == a + b)
+    }
+
+    @Test func aNewInitSegmentIsWrittenWhereItBeginsAndAResumeThatDoesNotKnowWhereTheyStartBeginsAnew() async throws {
+        for (name, text) in ["i.mp4": "I1", "j.mp4": "J2", "a.m4s": "AAAA", "b.m4s": "BBBB", "c.m4s": "CCCC"] { server["/" + name] = .init(data: Data(text.utf8)) }
+        server["/media.m3u8"] = .init(data: Data("#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:4,\na.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"j.mp4\"\n#EXTINF:4,\nb.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\nc.m4s\n#EXT-X-ENDLIST\n".utf8))
+        let whole = Data("I1AAAAJ2BBBBCCCC".utf8)   // the same one is not repeated
+        let part = PartFile(folder: folder, name: "runs")
+        try part.prepare(size: nil)
+        _ = try await save("/media.m3u8", into: part)
+        #expect(try Data(contentsOf: part.url) == whole)
+        // Known: it carries on.
+        _ = try await save("/media.m3u8", into: part, skipping: 2, resumeOffset: 12, runStarts: [6])
+        #expect(try Data(contentsOf: part.url) == whole)
+        #expect(server.requests.filter { $0.path == "/a.m4s" }.count == 1)
+        // Saved by 0.5.1, which kept no such record and wrote the last init segment for all.
+        try part.truncate(to: 0)
+        try part.write(Data("J2AAAABBBB".utf8), at: 0)
+        _ = try await save("/media.m3u8", into: part, skipping: 2, resumeOffset: 10)
+        #expect(try Data(contentsOf: part.url) == whole)
     }
 
     @Test func missingSegmentFails() async throws {

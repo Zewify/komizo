@@ -65,13 +65,13 @@ public enum Filename {
     }
 
     /// `name.ext`, or `name 2.ext`, `name 3.ext`… — the first that neither exists nor has a part file in progress.
-    /// `ignoring` names files that do not count, such as a download's own part file.
-    public static func available(_ name: String, in folder: URL, ignoring: Set<String> = [], fileManager: FileManager = .default) -> String {
+    /// `ignoring` names files that do not count, such as a download's own part file; `isFree` may refuse a name for a reason of its own.
+    public static func available(_ name: String, in folder: URL, ignoring: Set<String> = [], fileManager: FileManager = .default, isFree: (String) -> Bool = { _ in true }) -> String {
         let ext = (name as NSString).pathExtension
         let stem = ext.isEmpty ? name : String(name.dropLast(ext.count + 1))
         var candidate = name
         var counter = 2
-        while isTaken(candidate, in: folder, ignoring: ignoring, fileManager: fileManager) {
+        while isTaken(candidate, in: folder, ignoring: ignoring, fileManager: fileManager) || !isFree(candidate) {
             candidate = ext.isEmpty ? "\(stem) \(counter)" : "\(stem) \(counter).\(ext)"
             counter += 1
         }

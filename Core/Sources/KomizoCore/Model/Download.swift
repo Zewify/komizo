@@ -186,6 +186,8 @@ public struct Download: Codable, Identifiable, Hashable, Sendable {
     public var mediaOffset: Int64?
     /// For a stream whose sound comes separately: 0 while the video track downloads, 1 for the audio track.
     public var mediaTrack: Int?
+    /// For a stream of several clips: the byte each clip after the first begins at, per track.
+    public var mediaRuns: [Int: [Int64]] = [:]
     /// A security-scoped bookmark for a folder chosen for this download alone, so the sandbox lets the app back in.
     public var folderBookmark: Data?
     /// For a DASH download: where the audio track comes from (the video track is `url`).
@@ -210,7 +212,7 @@ public struct Download: Codable, Identifiable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, url, finalURL, kind, name, folder, size, context, state, segments, resumable, validator, contentType, added, finished,
-             partPath, finalPath, mediaDone, mediaTotal, mediaOffset, mediaTrack, folderBookmark, audioURL, media, mediaNote
+             partPath, finalPath, mediaDone, mediaTotal, mediaOffset, mediaTrack, mediaRuns, folderBookmark, audioURL, media, mediaNote
     }
 
     /// A library written by 0.4.3 or before.
@@ -240,6 +242,7 @@ public struct Download: Codable, Identifiable, Hashable, Sendable {
         mediaTotal = try c.decodeIfPresent(Int.self, forKey: .mediaTotal)
         mediaOffset = try c.decodeIfPresent(Int64.self, forKey: .mediaOffset)
         mediaTrack = try c.decodeIfPresent(Int.self, forKey: .mediaTrack)
+        mediaRuns = try c.decodeIfPresent([Int: [Int64]].self, forKey: .mediaRuns) ?? [:]
         folderBookmark = try c.decodeIfPresent(Data.self, forKey: .folderBookmark)
         audioURL = try c.decodeIfPresent(URL.self, forKey: .audioURL)
         media = try c.decodeIfPresent(Bool.self, forKey: .media) ?? false
@@ -248,16 +251,37 @@ public struct Download: Codable, Identifiable, Hashable, Sendable {
 
     public var bytesReceived: Int64 { segments.reduce(0) { $0 + $1.written } }
 
-    /// The part files of a stream saved as two tracks; they go with the download when it is cancelled or removed.
-    public var trackParts: (video: PartFile, audio: PartFile) {
-        let stem = (name as NSString).deletingPathExtension
-        return (PartFile(folder: folder, name: stem + " (video)"), PartFile(folder: folder, name: stem + " (audio)"))
+    /// The part files of a download saved as two tracks; they and the clips go with it when it is cancelled or removed.
+    public var trackParts: (video: PartFile, audio: PartFile) { trackParts(stem) }
+
+    /// The name, whole: a stream's has no extension, and what follows a dot in it may be all that tells two apart.
+    private var stem: String { kind == .dash && name.hasSuffix(".mp4") ? String(name.dropLast(4)) : name }
+
+    private func trackParts(_ stem: String) -> (video: PartFile, audio: PartFile) {
+        let ext = kind == .dash ? ".mp4" : ""
+        return (PartFile(folder: folder, name: stem + " (video)" + ext), PartFile(folder: folder, name: stem + " (audio)" + ext))
     }
 
     public var trackPartPaths: [String] {
-        guard kind.isStream else { return [] }
-        return [trackParts.video.url.path, trackParts.audio.url.path]
+        guard kind != .file else { return [] }
+        return [trackParts.video.url.path, trackParts.audio.url.path] + (kind.isStream ? [clipsFolder.path] : [])
     }
+
+    /// Every path that is this download's alone until it is over.
+    var heldPaths: [String] { partPath.map { [$0] + trackPartPaths } ?? [] }
+
+    /// What 0.5.1 called the two parts, when that was not this: it cut the name at its last dot, so others may have written there too.
+    var formerTrackPartPaths: [String] {
+        let former = (name as NSString).deletingPathExtension
+        guard kind != .file, former != stem else { return [] }
+        return [trackParts(former).video.url.path, trackParts(former).audio.url.path]
+    }
+
+    /// Where the clips of a stream are while they are joined.
+    var clipsFolder: URL { PartFile(folder: folder, name: stem + " (clips)").url }
+
+    /// What a stream is called once its tracks or clips are joined.
+    var joinedName: String { name.hasSuffix(".mp4") ? name : name + ".mp4" }
 
     /// 0...1 while the size is known (segments, for a stream), nil otherwise.
     public var fraction: Double? {

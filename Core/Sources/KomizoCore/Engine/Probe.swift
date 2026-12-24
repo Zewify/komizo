@@ -37,11 +37,12 @@ public enum Probe {
 
         var size: Int64?
         var acceptsRanges = false
+        let possible: ClosedRange<Int64> = 0...(1 << 50)   // a petabyte: no file is larger, and sums of it do not overflow
         if http.statusCode == 206, let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
-           let slash = contentRange.lastIndex(of: "/"), let total = Int64(contentRange[contentRange.index(after: slash)...].trimmingCharacters(in: .whitespaces)) {
+           let slash = contentRange.lastIndex(of: "/"), let total = Int64(contentRange[contentRange.index(after: slash)...].trimmingCharacters(in: .whitespaces)), possible.contains(total) {
             size = total
             acceptsRanges = true
-        } else if let length = http.value(forHTTPHeaderField: "Content-Length"), let total = Int64(length) {
+        } else if http.statusCode != 206, let length = http.value(forHTTPHeaderField: "Content-Length"), let total = Int64(length), possible.contains(total) {
             size = total
         }
 

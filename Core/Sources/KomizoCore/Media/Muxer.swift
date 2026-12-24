@@ -26,31 +26,62 @@ public struct MediaInfo: Sendable, Hashable {
     }
 }
 
-/// Joins a video-only file and an audio-only file into one MP4 by copying their tracks, never re-encoding:
-/// what a site that streams DASH separately needs on the way to a file that plays with sound.
+/// Joins tracks into one MP4 by copying them, never re-encoding: what a site that keeps sound apart, or streams several
+/// clips in a row, needs on the way to a file that plays.
 public enum Muxer {
-    public static func join(video videoURL: URL, audio audioURL: URL, into output: URL) async throws -> MediaInfo {
-        let video = AVURLAsset(url: videoURL), audio = AVURLAsset(url: audioURL)
-        guard let videoTrack = try? await video.loadTracks(withMediaType: .video).first else {
-            throw DownloadFailure("The video part could not be read.")
-        }
-        guard let audioTrack = try? await audio.loadTracks(withMediaType: .audio).first else {
-            throw DownloadFailure("The audio part could not be read.")
-        }
+    /// Each file of `video` and of `audio` is one clip, in order; without `audio` the sound is in the `video` files.
+    public static func join(video videoURLs: [URL], audio audioURLs: [URL] = [], into output: URL) async throws -> MediaInfo {
+        // The length of a transport stream is otherwise a guess, some frames short: they would be missing before the next clip.
+        let several = max(videoURLs.count, audioURLs.count) > 1
+        let load = { (url: URL) in AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: several]) }
+        let videos = videoURLs.map(load), audios = audioURLs.isEmpty ? videos : audioURLs.map(load)
         let composition = AVMutableComposition()
-        do {
-            let videoDuration = try await video.load(.duration), audioDuration = try await audio.load(.duration)
-            guard let v = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
-                  let a = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+        var picture: AVMutableCompositionTrack?, sound: AVMutableCompositionTrack?
+        func add(_ type: AVMediaType) throws -> AVMutableCompositionTrack {
+            guard let track = composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid) else {
                 throw DownloadFailure("Could not set up the join.")
             }
-            try v.insertTimeRange(CMTimeRange(start: .zero, duration: videoDuration), of: videoTrack, at: .zero)
-            try a.insertTimeRange(CMTimeRange(start: .zero, duration: audioDuration), of: audioTrack, at: .zero)
-            v.preferredTransform = try await videoTrack.load(.preferredTransform)
-        } catch let failure as DownloadFailure {
-            throw failure
-        } catch {
-            throw DownloadFailure("Could not join the parts: \(error.localizedDescription)")
+            return track
+        }
+        // A clip begins in both tracks when the one before has shown its last picture, as in a player: their lengths differ by
+        // a moment, which would add up. Only when the tracks do not have the same clips does each go by its own.
+        var pictureAt = CMTime.zero, soundAt = CMTime.zero
+        let together = videos.count == audios.count
+        for index in 0..<max(videos.count, audios.count) {
+            let video = index < videos.count ? videos[index] : nil, audio = index < audios.count ? audios[index] : nil
+            let videoTrack = try? await video?.loadTracks(withMediaType: .video).first
+            let audioTrack = try? await audio?.loadTracks(withMediaType: .audio).first
+            if !several || (videoTrack == nil && audioTrack == nil) {
+                if videoTrack == nil { throw DownloadFailure("The video part could not be read.") }
+                if audioTrack == nil { throw DownloadFailure("The audio part could not be read.") }
+            }
+            // A clip may be silent, or only sound, but what it has is never left out without a word.
+            if video != nil, videoTrack == nil, !audioURLs.isEmpty || StreamRuns.holds(videoURLs[index]).picture { throw DownloadFailure("The video part could not be read.") }
+            if audio != nil, audioTrack == nil, !audioURLs.isEmpty || StreamRuns.holds(videoURLs[index]).sound { throw DownloadFailure("The audio part could not be read.") }
+            do {
+                var shown = CMTime.zero, heard = CMTime.zero
+                if let video, let videoTrack {
+                    shown = several ? try await videoTrack.load(.timeRange).end : try await video.load(.duration)
+                    let track = try picture ?? add(.video)
+                    if picture == nil { track.preferredTransform = try await videoTrack.load(.preferredTransform) }
+                    picture = track
+                    try track.insertTimeRange(CMTimeRange(start: .zero, duration: shown), of: videoTrack, at: pictureAt)
+                }
+                if let audio, let audioTrack {
+                    heard = several ? try await audioTrack.load(.timeRange).end : try await audio.load(.duration)
+                    if together, videoTrack != nil, index < videos.count - 1 { heard = min(heard, shown) }
+                    let track = try sound ?? add(.audio)
+                    sound = track
+                    try track.insertTimeRange(CMTimeRange(start: .zero, duration: heard), of: audioTrack, at: soundAt)
+                }
+                let length = videoTrack == nil ? heard : shown
+                pictureAt = pictureAt + (together ? length : shown)
+                soundAt = soundAt + (together ? length : heard)
+            } catch let failure as DownloadFailure {
+                throw failure
+            } catch {
+                throw DownloadFailure("Could not join the parts: \(error.localizedDescription)")
+            }
         }
         guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
             throw DownloadFailure("This Mac cannot join these parts.")
@@ -61,7 +92,7 @@ public enum Muxer {
         } catch {
             throw DownloadFailure("Joining failed: \(error.localizedDescription)")
         }
-        guard let info = await MediaInfo.inspect(output), info.hasVideo, info.hasAudio else {
+        guard let info = await MediaInfo.inspect(output), info.hasVideo == (picture != nil), info.hasAudio == (sound != nil) else {
             throw DownloadFailure("The joined file is missing a track.")
         }
         return info

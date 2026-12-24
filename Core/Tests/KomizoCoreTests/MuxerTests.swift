@@ -90,7 +90,7 @@ struct MuxerTests {
         let video = folder.appendingPathComponent("v.mp4"), audio = folder.appendingPathComponent("a.mp4"), out = folder.appendingPathComponent("joined.mp4")
         try Fixtures.videoOnly(at: video)
         try Fixtures.audioOnly(at: audio)
-        let info = try await Muxer.join(video: video, audio: audio, into: out)
+        let info = try await Muxer.join(video: [video], audio: [audio], into: out)
         #expect(info.hasVideo && info.hasAudio)
         let tracks = try #require(await MediaInfo.inspect(out))
         #expect(tracks.hasVideo && tracks.hasAudio)
@@ -110,6 +110,6 @@ struct MuxerTests {
         let video = folder.appendingPathComponent("v.mp4"), junk = folder.appendingPathComponent("junk.mp4")
         try Fixtures.videoOnly(at: video)
         try Data("not a file".utf8).write(to: junk)
-        await #expect(throws: DownloadFailure.self) { try await Muxer.join(video: video, audio: junk, into: folder.appendingPathComponent("x.mp4")) }
+        await #expect(throws: DownloadFailure.self) { try await Muxer.join(video: [video], audio: [junk], into: folder.appendingPathComponent("x.mp4")) }
     }
 }

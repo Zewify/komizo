@@ -85,4 +85,11 @@ struct ProbeTests {
             try await Probe.run(server.url("/nope"), context: RequestContext(), session: .shared)
         }
     }
+
+    @Test(arguments: ["bytes 0-0/-5", "bytes 0-0/9223372036854775807", "bytes 0-0/*"]) func aSizeThatCannotBeIsNoSize(_ range: String) async throws {
+        server.supportsRanges = false
+        server["/odd.bin"] = .init(data: Data([1]), headers: ["Content-Range": range], status: 206)
+        let result = try await Probe.run(server.url("/odd.bin"), context: RequestContext(), session: .shared)
+        #expect(result.size == nil && !result.acceptsRanges, "one byte is what was asked for, not the file")
+    }
 }

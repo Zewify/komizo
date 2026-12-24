@@ -7,19 +7,25 @@ const vm = require('node:vm');
 const SITE = 'http://www.site.example', CDN = 'http://cdn.site.example', OTHER = 'http://other.example';
 const cookie = (name, domain, sameSite = 'lax') => ({ name, value: '1', domain, hostOnly: !domain.startsWith('.'), path: '/', secure: false, sameSite });
 const event = () => { const listeners = []; return { listeners, addListener: (f) => listeners.push(f), removeListener: (f) => listeners.splice(listeners.indexOf(f), 1) }; };
-const later = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
-let answers = [], jar = [], posts = [], fetches = [], kept = [], page = SITE + '/', incognito = false, scanned = [], nextRequest = 0;
+const { setTimeout: clock } = globalThis;
+let speed = 1;   // of the background's own waits
+globalThis.setTimeout = (f, ms, ...rest) => clock(f, ms / speed, ...rest);
+const later = (ms = 20) => new Promise((resolve) => clock(resolve, ms));
+const until = async (test) => { for (let i = 0; i < 300 && !test(); i++) await later(5); assert.ok(test(), String(test)); };
+let asked = [], answers = [], jar = [], posts = [], fetches = [], kept = [], page = SITE + '/', incognito = false, scanned = [], nextRequest = 0;
 let playing = [], lengths = {}, waiting = async () => true;
+let stored = {}, browser = [], decisions = [], tabs = {}, small = false, held = 0, most = 0;
 
 const chrome = {
-  storage: { local: { get: async (d) => ({ ...d, token: 't', connected: true, media: true }), set: async () => {} }, onChanged: event() },
+  storage: { local: { get: async (d) => ({ ...d, token: 't', connected: true, media: true, ...(d ? Object.fromEntries(Object.entries(stored).filter(([k]) => k in d)) : stored) }), set: async (more) => { Object.assign(stored, structuredClone(more)); }, remove: async (key) => { delete stored[key]; } }, onChanged: event() },
   action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
   runtime: { sendMessage: async () => null, onMessage: event(), onInstalled: event(), onStartup: event() },
-  tabs: { get: async (id) => ({ id, url: page, incognito }), onRemoved: event(), onUpdated: event(), sendMessage: async (tab, message, options) => (message.type === 'waiting' ? waiting(message, options) : { items: scanned }) },
+  tabs: { get: async (id) => { if (tabs[id] === null) throw new Error('No tab'); return { id, url: page, incognito, ...tabs[id] }; }, onRemoved: event(), onUpdated: event(), sendMessage: async (tab, message, options) => (message.type === 'scan' ? { items: scanned } : waiting(message, options)) },
   scripting: { executeScript: async ({ func }) => [{ result: func?.name === 'frameVideos' ? playing : null }] },
-  webRequest: { onSendHeaders: event(), onHeadersReceived: event(), OnSendHeadersOptions: { EXTRA_HEADERS: 'extraHeaders' } },
+  webRequest: { onBeforeRequest: event(), onResponseStarted: event(), onErrorOccurred: event(), onSendHeaders: event(), onHeadersReceived: event(), OnSendHeadersOptions: { EXTRA_HEADERS: 'extraHeaders' } },
+  alarms: { create() {}, onAlarm: event() },
   contextMenus: { removeAll: (done) => done(), create: () => {}, onClicked: event() },
-  downloads: { onCreated: event(), cancel: async (id) => { kept = kept.filter((k) => k !== id); }, erase: async () => {} },
+  downloads: { onCreated: event(), search: async ({ id }) => [{ id, state: small ? 'complete' : 'in_progress' }], cancel: async (id) => { browser.push('cancel'); kept = kept.filter((k) => k !== id); }, erase: async () => {}, pause: async () => { browser.push('pause'); }, resume: async () => { browser.push('resume'); } },
   cookies: { getAll: async ({ url }) => { const { hostname } = new URL(url); return jar.filter((c) => c.domain === hostname || (!c.hostOnly && hostname.endsWith(c.domain))); } },
 };
 
@@ -28,6 +34,17 @@ before(async () => {
   globalThis.fetch = async (url, options = {}) => {
     const path = url.startsWith('http://127.0.0.1:48512') ? new URL(url).pathname : null;
     if (path === '/status') return Response.json({ features: { media: true, av1: true } });
+    if (path === '/decision') {
+      options.signal?.throwIfAborted();   // as a real fetch does
+      const next = decisions.length > 1 ? decisions.shift() : decisions[0];
+      if (next instanceof Error) throw next;
+      const { ids } = JSON.parse(options.body);
+      asked.push(ids);
+      if (typeof next === 'number') return new Response('', { status: next });
+      if (typeof next !== 'function') return Response.json({ decisions: Object.fromEntries(ids.map((id) => [id, next])) });
+      most = Math.max(most, ++held);
+      try { return Response.json({ decisions: await next(ids, options.signal) }); } finally { held -= 1; }
+    }
     if (path) { posts.push({ path, ...JSON.parse(options.body) }); return path === '/inspect' ? Response.json(posts.at(-1).items.filter((i) => lengths[i.url]).map((i) => ({ url: i.url, video: true, audio: true, width: 1280, height: 720, ...lengths[i.url] }))) : answers.shift() || Response.json({ id: '1' }); }
     fetches.push(`${url} ${options.credentials}`);
     return new Response('#EXTM3U');
@@ -39,6 +56,7 @@ beforeEach(() => {
   jar = [cookie('strict', 'www.site.example', 'strict'), cookie('lax', 'www.site.example'), cookie('cdn', 'cdn.site.example')];
   posts = []; fetches = []; kept = []; page = SITE + '/'; incognito = false; scanned = [];
   answers = []; playing = []; lengths = {}; waiting = async () => true;
+  stored = {}; browser = []; asked = []; decisions = ['taken']; tabs = {}; small = false; held = 0; most = 0; speed = 1;
   load();
 });
 
@@ -58,7 +76,7 @@ function browse(url, sent, contentType = 'video/mp4', more = {}) {
 }
 /// The request alone; what it returns is its answer coming in.
 function ask(url, sent = '', contentType = 'video/mp4', more = {}) {
-  const details = { requestId: String(++nextRequest), url, tabId: 1, frameId: 0, initiator: new URL(page).origin, ...more };
+  const details = { requestId: String(++nextRequest), url, method: 'GET', tabId: 1, frameId: 0, initiator: new URL(page).origin, ...more };
   for (const f of chrome.webRequest.onSendHeaders.listeners) f({ ...details, requestHeaders: sent ? [{ name: 'Cookie', value: sent }] : [] });
   return () => { for (const f of chrome.webRequest.onHeadersReceived.listeners) f({ ...details, statusCode: 200, responseHeaders: [{ name: 'Content-Type', value: contentType }] }); };
 }
@@ -138,13 +156,251 @@ test('the copies of one video go over as one grab, until Komizo takes one or the
   assert.equal(posts.length, 1);
 });
 
-test('a caught download Komizo refuses stays with the browser, one the user cancelled does not come back', async () => {
-  const start = async (id) => { kept.push(id); for (const f of chrome.downloads.onCreated.listeners) await f({ id, url: OTHER + '/a.zip' }); };
-  answers = [Response.json({ error: 'gone' }, { status: 400 }), Response.json({ cancelled: true }, { status: 201 })];
-  await start(1);
-  assert.equal(posts[0].browserKeeps, true, 'so Komizo can say so');
-  await start(2);
-  assert.deepEqual(kept, [1]);
+// MARK: What was caught is the browser's until the user presses Start
+
+const create = async (item) => { for (const f of chrome.downloads.onCreated.listeners) await f({ id: 1, url: OTHER + '/a.zip', ...item }); };
+const refused = () => Response.json({ error: 'gone' }, { status: 400 });
+
+test('a download of the browser waits, paused, until the user has decided in Komizo', async () => {
+  speed = 50;
+  const quits = [1, 2, 3].map(() => new Error('refused'));
+  for (const [name, answer, decided, then] of [
+    ['Start', undefined, ['waiting', 'waiting', 'taken'], 'cancel'],
+    ['Cancel', undefined, ['waiting', 'released'], 'resume'],
+    ['Cancel before it is found', Response.json({ cancelled: true }, { status: 201 }), [], 'resume'],
+    ['refused', undefined, ['waiting', 'refused'], 'resume'],
+    ['refused by Komizo 0.5.1', refused(), [], 'resume'],
+    ['Komizo quits while its window is open', undefined, ['waiting', ...quits], 'resume'],
+    ['one question fails', undefined, [new Error('refused'), 'taken'], 'cancel'],
+    ['a Komizo that does not know the question', undefined, [404], 'cancel'],
+  ]) {
+    browser = []; posts = []; asked = []; answers = answer ? [answer] : []; decisions = decided;
+    await create();
+    assert.deepEqual(browser, ['pause', then], name);
+    assert.equal(posts[0].browserKeeps, true, 'so Komizo can say so');
+    assert.ok(asked.flat().every((id) => id === posts[0].id), name);
+    assert.deepEqual(stored, {}, name);
+  }
+});
+
+test('one question is asked about everything that waits, so that connections to Komizo stay free', async () => {
+  const answer = {};
+  decisions = [(ids, signal) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(new Error('aborted')));
+    const look = () => (ids.some((id) => answer[id]) ? resolve(Object.fromEntries(ids.map((id) => [id, answer[id] || 'waiting']))) : clock(look, 2));
+    look();
+  })];
+  const all = [];
+  for (let n = 0; n < 10; n++) all.push(create({ id: n, url: `${OTHER}/${n}.zip` }));
+  await until(() => asked.at(-1)?.length === 10);
+  assert.equal(most, 1);
+  answer[posts[4].id] = 'taken';
+  await until(() => asked.at(-1).length === 9);
+  for (const { id } of posts) answer[id] ??= 'released';
+  await Promise.all(all);
+  assert.deepEqual([most, browser.filter((b) => b === 'cancel').length, browser.filter((b) => b === 'resume').length, stored], [1, 1, 9, {}]);
+});
+
+test('a file so small that the browser has it already stays there, and no window opens', async () => {
+  small = true;
+  await create();
+  assert.deepEqual([posts, stored], [[], {}]);
+});
+
+test('what cannot be asked for again by its address is left with the browser', async () => {
+  browse(OTHER + '/export.zip', '', 'application/zip', { method: 'POST' });
+  await create({ url: OTHER + '/export.zip' });
+  await create({ url: 'blob:http://other.example/1' });
+  await create({ url: 'data:text/plain,1' });
+  assert.deepEqual([posts, browser], [[], []]);
+});
+
+// MARK: A clicked link is given back
+
+/// The user clicks a link; what the page is asked to do with it later goes to `waiting`.
+const clicked = (url, { tab = 1, frameId = 0 } = {}) => new Promise((resolve) => chrome.runtime.onMessage.listeners[0](
+  { type: 'download', url, referrer: page, pageTitle: 'T' }, { frameId, tab: { id: tab, url: page, title: 'T' } }, resolve));
+/// The browser's request for a link opened again: `asks` when it goes out, `answers` when the site answers.
+const asks = (url, tabId = 1) => { const d = { requestId: String(++nextRequest), url, tabId, frameId: 0 }; for (const f of chrome.webRequest.onBeforeRequest.listeners) f(d); return d; };
+const replies = (d) => { for (const f of [...chrome.webRequest.onResponseStarted.listeners]) f(d); };
+const fails = (d) => { for (const f of [...chrome.webRequest.onErrorOccurred.listeners]) f(d); };
+const wake = async () => { for (const f of chrome.alarms.onAlarm.listeners) f({ name: 'komizo-status' }); await later(); };
+
+test('a decision made while the background was away is carried out by the next one', async () => {
+  stored = { 'held-A': { id: 'A', download: 7 }, 'held-B': { id: 'B', url: OTHER + '/b.zip', about: {}, tabId: 1, frameId: 0 } };
+  const told = [];
+  waiting = async (message) => { told.push(message); return true; };
+  decisions = ['released'];
+  await wake();
+  assert.deepEqual(browser, ['resume']);
+  assert.deepEqual(told, [{ type: 'clickAgain', url: OTHER + '/b.zip' }]);
+  await create({ url: OTHER + '/b.zip' });
+  assert.deepEqual([posts, stored], [[], {}]);
+});
+
+test('a clicked link the user cancels is the browser\'s, once, and is not caught again', async () => {
+  speed = 20;
+  const url = OTHER + '/a.zip', told = [];
+  waiting = async (message, options) => { told.push([message.type, message.url, options.frameId]); return true; };
+  assert.equal((await clicked(url, { frameId: 3 })).ok, true);
+  await until(() => !Object.keys(stored).length);
+  assert.deepEqual(told, [], 'started in Komizo');
+  for (const answer of [undefined, Response.json({ cancelled: true }, { status: 201 }), new Response('', { status: 401 })]) {
+    told.length = 0; posts = []; browser = []; decisions = ['released']; answers = answer ? [answer] : [];
+    assert.equal((await clicked(url, { frameId: 3 })).ok, true, 'the page does not take it back by itself as well');
+    await until(() => told.length);
+    assert.deepEqual(told, [['clickAgain', url, 3]]);
+    await create({ url, finalUrl: OTHER + '/elsewhere/a.zip' });
+    assert.deepEqual([posts.length, browser, stored.token], [1, [], answer?.status === 401 ? null : undefined], 'the browser has it');
+    delete stored.token;
+    await until(() => !Object.keys(stored).length);
+  }
+  await create({ url });
+  assert.equal(posts.length, 2, 'the next one is caught');
+});
+
+test('links given back together are opened one after the other, however slow the site is, and in every tab at once', async () => {
+  speed = 200;
+  const links = ['a', 'b', 'c'].map((n) => `${OTHER}/${n}.zip`), told = [];
+  waiting = async (message, options) => { told.push(message.url); return true; };
+  let quit = false;
+  decisions = [async (ids) => { while (!quit) await later(2); throw new Error('Komizo has quit'); }];
+  for (const url of links) await clicked(url);
+  await clicked(OTHER + '/other.zip', { tab: 2 });
+  await until(() => posts.length === 4);
+  quit = true;
+  await until(() => told.length === 2);
+  assert.deepEqual([...told].sort(), [links[0], OTHER + '/other.zip'], 'another tab does not wait');
+  asks(OTHER + '/other.zip', 2);
+  for (const url of links) {
+    await until(() => told.includes(url));
+    const request = asks(url);
+    await later(250);   // 50 seconds
+    assert.equal(told.at(-1) === url || told.length === 2, true, 'the next would make the browser drop this one');
+    replies(request);
+    await create({ url });
+  }
+  await create({ url: OTHER + '/other.zip' });
+  await until(() => !Object.keys(stored).some((k) => k.startsWith('held-')));
+  assert.deepEqual(posts.map((p) => p.path), ['/downloads', '/downloads', '/downloads', '/downloads'], 'nothing was lost');
+});
+
+test('a link the browser holds back lets the next one go, is told of after a while, and may still be allowed', async () => {
+  speed = 200;
+  const [a, b] = [OTHER + '/a.zip', OTHER + '/b.zip'], told = [];
+  waiting = async (message) => { if (message.type === 'clickAgain') { told.push(message.url); clock(() => replies(asks(message.url)), 1); } return true; };
+  decisions = ['released'];
+  await clicked(a); await clicked(b);
+  await until(() => told.length === 2);
+  assert.deepEqual(posts.map((p) => p.path), ['/downloads', '/downloads'], 'long before that');
+  await until(() => posts.length === 4);
+  assert.deepEqual(posts.slice(2).map((p) => [p.path, p.url, p.pageTitle]), [['/lost', a, 'T'], ['/lost', b, 'T']]);
+  await later();
+  await create({ url: a });
+  assert.equal(posts.length, 4, 'allowed after all: not caught again');
+  await wake();
+  assert.deepEqual([posts.length, told.length], [4, 2], 'told once, opened once');
+  for (const [key, held] of Object.entries(stored)) stored[key] = { ...held, until: 1 };
+  await wake();
+  assert.deepEqual(stored, {});
+});
+
+test('a link whose request fails is told of at once', async () => {
+  speed = 20;
+  waiting = async (message) => { clock(() => fails(asks(message.url)), 1); return true; };
+  decisions = ['released'];
+  await clicked(OTHER + '/a.zip');
+  await until(() => posts.length === 2);
+  assert.equal(posts[1].path, '/lost');
+});
+
+test('a file the browser shows itself is no loss', async () => {
+  speed = 200;
+  const url = OTHER + '/a.pdf';
+  for (const [frameId, shows] of [[0, () => { tabs[1] = { url: url + '#page=2' }; }], [3, () => { waiting = async () => undefined; }]]) {
+    posts = []; tabs = {}; decisions = ['released'];
+    waiting = async (message) => { if (message.type === 'clickAgain') clock(() => { replies(asks(url)); shows(); }, 1); return true; };
+    await clicked(url, { frameId });
+    await until(() => !Object.keys(stored).length);
+    assert.deepEqual(posts.map((p) => p.path), ['/downloads']);
+  }
+});
+
+test('a link whose page has made way for another is told of at once, and goes nowhere by itself', async () => {
+  const url = OTHER + '/a.pdf', told = [];
+  for (const there of [undefined, false]) {
+    posts = []; told.length = 0; decisions = ['released'];
+    waiting = async (message) => { told.push(message.type); return there; };
+    await clicked(url);
+    await until(() => posts.length === 2);
+    assert.deepEqual([posts.map((p) => p.path), told], [['/downloads', '/lost'], ['clickAgain']]);
+    await until(() => !Object.keys(stored).length);
+  }
+});
+
+// The browser counts what an extension opens as the user's own doing, and sends a site's `SameSite=Strict` cookies along.
+// A page chooses its links, so only its own click may lead there.
+test('no part of the extension opens or loads an address: only the page\'s own link does, clicked again', () => {
+  for (const file of ['background.js', 'content.js', 'popup.js', 'options.js', 'lib/links.js', 'lib/media.js', 'lib/request.js']) {
+    const code = readFileSync(`${__dirname}/../${file}`, 'utf8').replace(/^\s*\/\/.*$/gm, '');
+    assert.doesNotMatch(code, /tabs\??\.(create|update|duplicate)|windows\??\.create|downloads\??\.download|sessions\??\.|window\.open|\bopen\(|location(\.href)?\s*=[^=]|location\??\.(assign|replace)/, file);
+  }
+});
+
+test('an address is the same one with https or a #, however long the site takes', async () => {
+  speed = 200;
+  const url = OTHER + '/a.pdf#page=2', safe = url.replace('http:', 'https:');
+  const run = async (then) => {
+    posts = []; tabs = {}; decisions = ['released'];
+    let request;
+    waiting = async () => { clock(() => { request = asks(safe); }, 1); return true; };
+    await clicked(url);
+    await until(() => request);
+    await later(250);   // 50 seconds
+    await then(request);
+    await until(() => !Object.keys(stored).length);
+    assert.deepEqual(posts.map((p) => p.path), ['/downloads']);
+  };
+  await run((request) => { replies(request); tabs[1] = { url: safe }; });
+  await run(() => create({ url: safe }));
+});
+
+test('a link nobody could be told of is not looked for in the browser again', async () => {
+  const held = { id: 'A4', url: OTHER + '/a.zip', about: {}, tabId: 1, frameId: 0, given: 1, until: Date.now() + 60_000 };
+  stored = { 'held-A4': held };
+  decisions = ['released'];
+  await wake();
+  assert.deepEqual(posts.map((p) => p.path), ['/lost'], 'at once, not after 30 seconds');
+});
+
+test('a cancelled link whose page is gone goes to Komizo to say so, also when Komizo is away just then', async () => {
+  const url = OTHER + '/a.zip', about = { referrer: page, pageTitle: 'T' };
+  waiting = async () => { throw new Error('No tab with id: 1'); };
+  tabs[1] = null;
+  stored = { 'held-A2': { id: 'A2', url, about, tabId: 1, frameId: 0 } };
+  decisions = ['released']; answers = [new Response('', { status: 500 })];
+  await wake();
+  assert.deepEqual([posts.map((p) => p.path), Object.keys(stored)], [['/lost'], ['held-A2']]);
+  await wake();
+  assert.deepEqual([posts.map((p) => [p.path, p.url, p.pageTitle]), stored], [[['/lost', url, 'T'], ['/lost', url, 'T']], {}]);
+  // Komizo never runs again: it is not kept for good.
+  stored = { 'held-A3': { id: 'A3', url, about, tabId: 1, frameId: 0 } };
+  answers = [new Response('', { status: 500 })];
+  await wake();
+  const { until: end } = stored['held-A3'];
+  assert.ok(end > Date.now() + 3600_000 && end <= Date.now() + 24 * 3600_000);
+  stored['held-A3'].until = Date.now() - 1;
+  await wake();
+  assert.deepEqual([posts.length, stored], [3, {}]);
+});
+
+test('Cancel means cancel for what the user sent on purpose', async () => {
+  answers = [Response.json({ cancelled: true }, { status: 201 }), Response.json({ cancelled: true }, { status: 201 })];
+  await grab({ kind: 'file', url: OTHER + '/v.mp4' });
+  for (const f of chrome.contextMenus.onClicked.listeners) await f({ linkUrl: OTHER + '/a.zip', pageUrl: page }, { title: 'T' });
+  await later();
+  assert.equal(posts.length, 2);
+  assert.deepEqual([asked, browser, stored], [[], [], {}]);
 });
 
 test('a page that changes its own address keeps what it fetched, a new page does not', async () => {
@@ -213,7 +469,7 @@ test('a link the user clicked goes over as the browser\'s own click would, one a
   const sent = [], clicks = [], extension = {};
   const context = vm.createContext({
     chrome: { ...chrome, extension, runtime: { onMessage: event(), sendMessage: async (m) => { sent.push(m); return { ok: true }; } } },
-    document: { addEventListener: (_, f) => clicks.push(f), title: 'T', readyState: 'complete' }, location: { href: OTHER + '/' }, window: { location: {}, addEventListener() {} }, URL,
+    document: { addEventListener: (_, f) => clicks.push(f), title: 'T', readyState: 'complete', createElement: () => ({}), querySelector: () => null }, location: { href: OTHER + '/' }, window: { location: {}, addEventListener() {} }, URL,
   });
   for (const file of ['lib/links.js', 'content.js']) vm.runInContext(readFileSync(`${__dirname}/../${file}`, 'utf8'), context);
   await later();
@@ -224,8 +480,10 @@ test('a link the user clicked goes over as the browser\'s own click would, one a
   click(true);
   assert.equal(sent.length, 1);
   await send(sent[0]);
+  await until(() => posts.length === 1);
   assert.equal(names(posts.at(-1)), 'lax', 'from another site');
   await send({ ...sent[0], referrer: SITE + '/files' });
+  await until(() => posts.length === 2);
   assert.equal(names(posts.at(-1)), 'strict,lax', 'from its own');
   extension.inIncognitoContext = true;
   click(true);
@@ -323,16 +581,16 @@ test('Facebook, feed to reel to the next reel and back to the feed', async () =>
 
 /// content.js in a page of its own: what it sent, a click in it, and a question put to it.
 async function contentPage(more = {}, reply = async () => ({ ok: true })) {
-  const sent = [], clicks = [], onMessage = event(), window = { location: {}, addEventListener() {} };
+  const sent = [], clicks = [], again = [], onMessage = event(), window = { location: {}, addEventListener() {} };
   const context = vm.createContext({
     chrome: { ...chrome, extension: {}, runtime: { onMessage, sendMessage: (m) => { sent.push(m); return reply(m); } } }, window, URL, location: { href: page },
-    document: { addEventListener: (_, f) => clicks.push(f), title: 'T', readyState: 'complete', documentElement: { outerHTML: '' }, querySelector: () => null, querySelectorAll: () => [] }, ...more,
+    document: { addEventListener: (_, f) => clicks.push(f), title: 'T', readyState: 'complete', createElement: () => { const made = { click: () => again.push(made) }; return made; }, documentElement: { outerHTML: '' }, querySelector: () => null, querySelectorAll: () => [] }, ...more,
   });
   for (const file of ['lib/links.js', 'lib/media.js', 'content.js']) vm.runInContext(readFileSync(`${__dirname}/../${file}`, 'utf8'), context);
   await later();
-  const click = (href) => { const anchor = { href, hasAttribute: () => false, closest: () => anchor }; clicks[0]({ isTrusted: true, button: 0, target: anchor, preventDefault() {}, stopPropagation() {} }); };
+  const click = (href, more = {}) => { const anchor = { href, rel: '', referrerPolicy: '', hasAttribute: (name) => name in more, closest: () => anchor, ...more }; clicks[0]({ isTrusted: true, button: 0, target: anchor, preventDefault() {}, stopPropagation() {} }); };
   const put = (message) => { let answer; for (const f of onMessage.listeners) f(message, {}, (a) => { answer = a; }); return answer; };
-  return { sent, click, put, context, window };
+  return { sent, click, put, context, window, again };
 }
 
 test('a page that is slow to come: what the old one still fetched meanwhile is not the new one\'s', async () => {
@@ -370,29 +628,31 @@ test('a page\'s own name for itself counts only until it changes its address', a
 
 // MARK: A clicked link Komizo refuses
 
-test('a clicked link that is refused: the page takes it back, and when the page is gone Komizo is told so', async () => {
+test('a clicked link that is refused: the browser gets it and Komizo hears so, and when nobody can take it as well', async () => {
+  speed = 20;
   const no = () => Response.json({ error: 'gone' }, { status: 400 }), url = OTHER + '/a.zip';
-  const about = { type: 'download', url, referrer: page, pageTitle: 'T' }, sender = { frameId: 3, tab: { id: 1, url: page, title: 'T' } };
-  const click = () => new Promise((resolve) => chrome.runtime.onMessage.listeners[0](about, sender, resolve));
-  let asked;
-  waiting = async (message, options) => { asked = [message.url, options.frameId]; return true; };
-  answers = [no()];
-  await click();
-  assert.deepEqual(asked, [url, 3]);
-  assert.deepEqual(posts.map((p) => [p.path, p.browserKeeps]), [['/downloads', undefined]], 'the browser has not got it yet');
-  for (const gone of [async () => { throw new Error('No tab with id: 1'); }, async () => undefined]) {
-    posts = []; waiting = gone; answers = [no()];
-    assert.equal((await click()).ok, false);
+  for (const [name, answer] of [['refused', undefined], ['by Komizo 0.5.1', no()]]) {
+    let told; posts = []; tabs = {};
+    waiting = async (message, options) => { told = [message.type, message.url, options.frameId]; return true; };
+    answers = answer ? [answer] : []; decisions = ['refused'];
+    await clicked(url, { frameId: 3 });
+    await until(() => told);
+    assert.deepEqual(told, ['clickAgain', url, 3], name);
+    await create({ url });
+    assert.deepEqual(posts.map((p) => [p.path, p.browserKeeps]), [['/downloads', undefined], ['/downloads', true]], 'the browser has not got the first yet');
+    await until(() => !Object.keys(stored).length);
+    posts = []; tabs = { 1: null }; waiting = async () => { throw new Error('No tab with id: 1'); };
+    answers = answer ? [no()] : [];
+    await clicked(url);
+    await until(() => posts.length === 2);
     assert.deepEqual(posts.map((p) => [p.path, p.url]), [['/downloads', url], ['/lost', url]]);
     assert.deepEqual(names(posts[1]), names(posts[0]), 'with all it takes to try again');
   }
-  posts = [];
-  await click();
-  assert.equal(posts.length, 1, 'taken');
 });
 
 test('what the user picked on a page without a title is told from what a page starts', async () => {
   await new Promise((resolve) => chrome.runtime.onMessage.listeners[0]({ type: 'download', url: OTHER + '/a.zip', pageTitle: '' }, { frameId: 0, tab: { id: 1, url: page, title: '' } }, resolve));
+  await until(() => posts.length === 1);
   for (const f of chrome.contextMenus.onClicked.listeners) await f({ linkUrl: OTHER + '/a.zip', pageUrl: page }, { title: '' });
   for (const f of chrome.downloads.onCreated.listeners) await f({ id: 1, url: OTHER + '/a.zip' });
   assert.deepEqual(posts.map((p) => !!p.pageTitle), [true, true, false]);
@@ -404,4 +664,28 @@ test('a page answers for the links it handed over, a later page in its place doe
   assert.equal(put({ type: 'waiting', url: SITE + '/a.zip' }), true);
   assert.ok(!put({ type: 'waiting', url: SITE + '/b.zip' }));
   assert.ok(!(await contentPage()).put({ type: 'waiting', url: SITE + '/a.zip' }));
+});
+
+test('a page clicks a link it handed over once more when asked to, as it was, and no other', async () => {
+  const { put, click, again, window } = await contentPage();
+  click(SITE + '/photo.jpg', { download: 'mine.jpg', rel: 'noreferrer', target: '_blank' });
+  assert.equal(put({ type: 'clickAgain', url: SITE + '/other.zip' }), false);
+  assert.equal(again.length, 0);
+  assert.equal(put({ type: 'clickAgain', url: SITE + '/photo.jpg' }), true);
+  assert.deepEqual(again.map(({ click, ...a }) => a), [{ href: SITE + '/photo.jpg', target: '_self', rel: 'noreferrer', referrerPolicy: '', download: 'mine.jpg' }]);
+  assert.deepEqual(window.location, {});
+});
+
+test('without the extension\'s background the page\'s own link is clicked, for a new tab as well', async () => {
+  // A reloaded extension leaves its script in the open pages, where asking throws at once.
+  for (const gone of [async () => { throw new Error('Could not establish connection'); }, () => { throw new Error('Extension context invalidated'); }, async () => ({ ok: false })]) {
+    const { click, again, context } = await contentPage({}, gone);
+    let count = 0;
+    for (const [target, base, then] of [['_blank', null, '_blank'], ['', '_blank', '_blank'], ['', null, '']]) {
+      context.document.querySelector = (what) => (what === 'base[target]' && base ? { target: base } : null);
+      click(OTHER + '/a.pdf', { target });
+      await later();
+      assert.deepEqual([again.length, again.at(-1).href, again.at(-1).target], [++count, OTHER + '/a.pdf', then]);
+    }
+  }
 });

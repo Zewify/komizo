@@ -20,8 +20,15 @@ public struct StreamSegment: Hashable, Sendable {
 
 /// The segments of one track, in order, after its init segment when it has one.
 public struct StreamTrack: Hashable, Sendable {
+    /// Where another clip begins, with a clock (and an init segment, when it has one) of its own.
+    public struct Break: Hashable, Sendable {
+        public var segment: Int
+        public var map: StreamSegment?
+    }
+
     public var segments: [StreamSegment]
     public var map: StreamSegment?
+    public var breaks: [Break] = []
 
     public init(segments: [StreamSegment], map: StreamSegment? = nil) {
         self.segments = segments
@@ -160,16 +167,16 @@ public enum StreamSource {
 
     static func hlsPlan(_ url: URL, fetcher: MediaFetcher) async throws -> StreamPlan {
         switch try await playlist(url, fetcher: fetcher) {
-        case .media(let segments, let map, let endList):
+        case .media(let track, let endList):
             guard endList else { throw liveStream }
-            return StreamPlan(video: StreamTrack(segments: segments, map: map))
+            return StreamPlan(video: track)
         case .master(let variants, let renditions):
             guard let best = HLS.best(of: variants) else { throw DownloadFailure("The playlist lists no streams.") }
-            guard case .media(let segments, let map, let endList) = try await playlist(best.uri, fetcher: fetcher) else {
+            guard case .media(let track, let endList) = try await playlist(best.uri, fetcher: fetcher) else {
                 throw DownloadFailure("The playlist only points at other playlists.")
             }
             guard endList else { throw liveStream }
-            var plan = StreamPlan(video: StreamTrack(segments: segments, map: map))
+            var plan = StreamPlan(video: track)
             let size = (best.resolution ?? "").lowercased().split(separator: "x").compactMap { Int($0) }
             if size.count == 2 { (plan.width, plan.height) = (size[0], size[1]) }
             let codecs = (best.codecs ?? "").lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
@@ -177,10 +184,10 @@ public enum StreamSource {
             plan.codec = codecs.first { !isSound($0) }
             plan.hasMuxedSound = codecs.contains(where: isSound)
             if let rendition = HLS.audio(for: best, in: renditions), let audioURL = rendition.uri {
-                guard case .media(let audioSegments, let audioMap, _) = try await playlist(audioURL, fetcher: fetcher) else {
+                guard case .media(let audio, _) = try await playlist(audioURL, fetcher: fetcher) else {
                     throw DownloadFailure("The stream's audio playlist points at other playlists.")
                 }
-                plan.audio = StreamTrack(segments: audioSegments, map: audioMap)
+                plan.audio = audio
             }
             return plan
         }

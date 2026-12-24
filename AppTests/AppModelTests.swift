@@ -340,6 +340,73 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.shown?.refusal, reason)
     }
 
+    /// The browser holds its own download until it is told what the user decided.
+    func testTheBrowserIsToldWhatTheUserDecided() async throws {
+        let (model, server, site) = try slowSite(100)
+        model.decisionLimit = .milliseconds(100)
+        let link = site.url("/a.zip").absoluteString, started = UUID(), cancelled = UUID(), refused = UUID()
+        func decision(_ id: UUID) async -> CatchDecision? { await model.server(server, decisionsOn: [id])[id] }
+
+        let first = await hand(IncomingDownload(url: link, browserKeeps: true, id: started), to: model, server)
+        let whileFinding = await decision(started)
+        XCTAssertEqual(whileFinding, .waiting)
+        _ = try await first.value
+        try await until { model.shown?.stage == .ready }
+        let whileOpen = await decision(started)
+        XCTAssertEqual(whileOpen, .waiting)
+        model.decisionLimit = .seconds(20)
+        async let asked = decision(started)   // the answer comes with the click, not at the limit
+        model.startCatch(try XCTUnwrap(model.shown?.id))
+        let afterStart = await asked
+        XCTAssertEqual(afterStart, .taken)
+
+        _ = try await hand(IncomingDownload(url: link, browserKeeps: true, id: cancelled), to: model, server).value
+        async let askedToo = decision(cancelled)
+        XCTAssertTrue(close(model))
+        let afterClosing = await askedToo
+        XCTAssertEqual(afterClosing, .released)
+
+        _ = await hand(IncomingDownload(url: site.url("/gone.mp4").absoluteString, pageTitle: "A Page", id: refused), to: model, server)
+        let afterRefusal = await decision(refused)
+        XCTAssertEqual(afterRefusal, .refused)
+        XCTAssertNotNil(model.shown?.refusal)
+
+        // Komizo is quit and opened again before the browser asked.
+        model.flush()
+        let relaunched = AppModel(store: store)
+        let later = await relaunched.server(server, decisionsOn: [started, cancelled])
+        XCTAssertEqual(later, [started: .taken, cancelled: .released])
+    }
+
+    /// The browser opens six connections to Komizo at most, so nothing may hold one per window.
+    func testManyWindowsHoldNoConnectionEach() async throws {
+        let (model, server, site) = try slowSite(3000)
+        let ids = (0..<10).map { _ in UUID() }, asked = ContinuousClock.now
+        for id in ids { _ = try await model.server(server, receive: IncomingDownload(url: site.url("/a.zip").absoluteString, browserKeeps: true, id: id), media: false) }
+        XCTAssertLessThan(ContinuousClock.now - asked, .seconds(1), "answered before the slow site has")
+        XCTAssertEqual(model.pending.count, 10)
+        async let decisions = model.server(server, decisionsOn: ids)
+        try await Task.sleep(for: .milliseconds(100))
+        model.dismissCatch(try XCTUnwrap(model.pending.first { $0.incoming.id == ids[7] }?.id))
+        let known = await decisions
+        XCTAssertEqual(known.filter { $0.value != .waiting }, [ids[7]: .released])
+        let stranger = UUID(), all = await model.server(server, decisionsOn: ids + [stranger])
+        XCTAssertEqual(all[stranger], .released, "at once, with the others still waiting")
+        XCTAssertEqual(all.values.filter { $0 == .waiting }.count, 9)
+        for caught in model.pending { model.dismissCatch(caught.id) }
+    }
+
+    func testWhatNeedsNoStartIsTaken() async throws {
+        let (model, server, site) = try slowSite()
+        model.setAskBeforeStarting(false)
+        let id = UUID(), incoming = IncomingDownload(url: site.url("/a.zip").absoluteString, browserKeeps: true, id: id)
+        let answer = Task { try await model.server(server, receive: incoming, media: false) }
+        try await until { model.isFindingStarted }
+        let decisions = await model.server(server, decisionsOn: [id])
+        XCTAssertEqual(decisions, [id: .taken])
+        _ = try await answer.value
+    }
+
     func testQuittingWaitsForWhatWasStarted() async throws {
         let (model, server, site) = try slowSite()
         XCTAssertFalse(model.isFindingStarted)

@@ -41,7 +41,8 @@ public enum MediaInspector {
         case "hls", "mpd":
             do {
                 let plan = try await StreamSource.plan(kind == "mpd" ? .mpd : .hls, url: url, fetcher: fetcher)
-                result.duration = plan.video.segments.reduce(0) { $0 + $1.duration }
+                let duration = plan.video.segments.reduce(0) { $0 + $1.duration }
+                result.duration = duration.isFinite ? duration : nil   // "inf" is a number to `Double`, and none to JSON
                 result.video = true
                 if plan.audio != nil || plan.hasMuxedSound { result.audio = true }
                 result.width = plan.width
