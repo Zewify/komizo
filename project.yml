@@ -11,8 +11,8 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.5.0"
-    CURRENT_PROJECT_VERSION: "9"
+    MARKETING_VERSION: "0.5.1"
+    CURRENT_PROJECT_VERSION: "10"
     MACOSX_DEPLOYMENT_TARGET: "15.0"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     DEAD_CODE_STRIPPING: YES
@@ -153,6 +153,8 @@ targets:
 schemes:
   Komizo:
     build:
+      # XcodeGen 2.47 and later otherwise builds for the build machine's own architecture only.
+      buildArchitectures: useTargetSettings
       targets:
         Komizo: all
         KomizoTests: [test]
